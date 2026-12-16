@@ -124,6 +124,16 @@ public sealed class AuditLog : IDisposable
         catch (Exception) { return null; }
     }
 
+    /// <summary>Reads a day file while the console may still be appending to it. On Windows a plain
+    /// File.ReadLines fails with a sharing violation against the open writer; this opens it ReadWrite-shared.</summary>
+    public static IEnumerable<string> ReadLinesShared(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var r = new StreamReader(fs, Encoding.UTF8);
+        string? line;
+        while ((line = r.ReadLine()) != null) yield return line;
+    }
+
     public static string Sha256Hex(string s) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(s))).ToLowerInvariant();
 
     /// <summary>Checks a day file: every line's hash matches its content and its prev matches the line before.
@@ -144,7 +154,7 @@ public sealed class AuditLog : IDisposable
     {
         string? prev = firstPrev, first = null, last = null;
         int n = 0, shots = 0;
-        foreach (var line in File.ReadLines(path, Encoding.UTF8))
+        foreach (var line in ReadLinesShared(path))
         {
             if (line.Length == 0) continue;
             n++;

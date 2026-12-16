@@ -226,7 +226,7 @@ public static class TimelineReport
     {
         var hashes = new Dictionary<string, string>();
         var rows = new List<(JsonElement E, DateTimeOffset At, long Seq)>();
-        foreach (var line in File.ReadLines(auditFile, Encoding.UTF8))
+        foreach (var line in AuditLog.ReadLinesShared(auditFile))
         {
             if (line.Length == 0) continue;
             JsonElement e;

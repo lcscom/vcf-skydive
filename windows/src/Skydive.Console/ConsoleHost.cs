@@ -309,8 +309,11 @@ public sealed class ConsoleHost : IAsyncDisposable
         AgentState = "stopped";
     }
 
+    private int _disposed;
+
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
         _stopping = true;
         _watchdog?.Dispose();
         await StopAgentAsync().ConfigureAwait(false);

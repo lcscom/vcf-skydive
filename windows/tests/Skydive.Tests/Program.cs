@@ -57,6 +57,20 @@ static class A
 
 public static class Tests
 {
+    /// <summary>The live audit file, read the way the console reads it (shared with the open writer).</summary>
+    /// <summary>Best-effort temp cleanup: Windows may hold a handle (AV scanner, late flush) for a moment.</summary>
+    static void Cleanup(string dir)
+    {
+        for (var i = 0; i < 10; i++)
+        {
+            try { if (Directory.Exists(dir)) Directory.Delete(dir, true); return; }
+            catch (IOException) { Thread.Sleep(200); }
+            catch (UnauthorizedAccessException) { Thread.Sleep(200); }
+        }
+    }
+
+    static string ReadAudit(AuditLog a) => string.Join("\n", AuditLog.ReadLinesShared(a.CurrentFile!));
+
     // ------------------------------------------------------------------ protocol
 
     public static void T_Protocol_Parses_Core_Messages()
@@ -304,7 +318,7 @@ public static class Tests
         A.False(AuditLog.Verify(file).Ok, "removed line");
         File.WriteAllLines(file, new[] { all[0], all[1].Replace("click e12", "click e13"), all[2] });
         A.False(AuditLog.Verify(file).Ok, "edited line");
-        Directory.Delete(dir, true);
+        Cleanup(dir);
     }
 
     // ------------------------------------------------------------------ screenshots
@@ -317,7 +331,7 @@ public static class Tests
     public static async Task T_Screenshots_In_Timeline_Order_With_Hashes()
     {
         var dir = Path.Combine(Path.GetTempPath(), "skydive-shots-" + Guid.NewGuid().ToString("N")[..8]);
-        using var audit = new AuditLog(Path.Combine(dir, "audit"));
+        var audit = new AuditLog(Path.Combine(dir, "audit"));
         var rec = new ShotRecorder(Path.Combine(dir, "shots"), audit.SessionId, new SolidCapture(), audit, new ShotRecorder.Options(MaxWidth: 200, Quality: 70));
         var s1 = rec.Shot("command", "NSX 세그먼트 확인");
         audit.Write("command", ("text", "NSX 세그먼트 확인"), ("shot", s1));
@@ -346,7 +360,8 @@ public static class Tests
         // highlight: the red outline sits at the target, scaled with the frame (400 -> 200 px wide)
         var path = Environment.GetEnvironmentVariable("JPEG_TEST_OUT");
         if (!string.IsNullOrEmpty(path)) File.Copy(Path.Combine(rec.SessionDir, files[2]!), path + ".action.jpg", true);
-        Directory.Delete(dir, true);
+        audit.Dispose(); // Windows cannot delete a file that is still open
+        Cleanup(dir);
     }
 
     public static void T_Imaging_Highlight_And_Downscale()
@@ -395,11 +410,11 @@ public static class Tests
         using (var a = new AuditLog(dir) { Redact = r.Apply })
         {
             a.Write("command", ("text", "주민번호 900101-1234567 사용자 찾기"));
-            var line = File.ReadAllText(a.CurrentFile!);
+            var line = ReadAudit(a);
             A.False(line.Contains("1234567"), "masked in the audit file");
             A.True(AuditLog.Verify(a.CurrentFile!).Ok);
         }
-        Directory.Delete(dir, true);
+        Cleanup(dir);
     }
 
     public static void T_Ops_Helpers()
@@ -518,11 +533,12 @@ public static class Tests
         await Next(ev, "finished");
         A.True(desk.NoteStatus != SimulatedDesktop.Status.Saved, "save was not approved");
         A.Eq("", desk.Text, "typing into a non-search field was refused");
-        var log = File.ReadAllText(audit.CurrentFile!);
+        var log = ReadAudit(audit);
         A.Contains(log, "\"type\":\"policy_denied\"");
         A.Contains(log, "\"readOnly\":true");
+        await host.DisposeAsync(); // stop the agent and flush before closing the log
         audit.Dispose();
-        Directory.Delete(dir, true);
+        Cleanup(dir);
     }
 
     public static async Task T_Host_Approval_Needs_Reason_And_Second_Approver()
@@ -545,9 +561,10 @@ public static class Tests
         A.Eq(null, host.Answer(id2, true, "정리", "kim.second"));
         await Next(ev, "finished");
         A.Eq(SimulatedDesktop.Status.Deleted, desk.NoteStatus);
-        A.Contains(File.ReadAllText(audit.CurrentFile!), "\"approver2\":\"kim.second\"");
+        A.Contains(ReadAudit(audit), "\"approver2\":\"kim.second\"");
+        await host.DisposeAsync(); // stop the agent and flush before closing the log
         audit.Dispose();
-        Directory.Delete(dir, true);
+        Cleanup(dir);
     }
 
     public static async Task T_Host_Change_Window_Closed_Denies()
@@ -558,9 +575,10 @@ public static class Tests
         host.Say("메모에 '야간' 라고 쓰고 저장해줘");
         await Next(ev, "finished");
         A.True(desk.NoteStatus != SimulatedDesktop.Status.Saved);
-        A.Contains(File.ReadAllText(audit.CurrentFile!), "변경 허용 시간");
+        A.Contains(ReadAudit(audit), "변경 허용 시간");
+        await host.DisposeAsync(); // stop the agent and flush before closing the log
         audit.Dispose();
-        Directory.Delete(dir, true);
+        Cleanup(dir);
     }
 
     public static async Task T_Host_Queue_Runs_In_Order()
@@ -574,8 +592,9 @@ public static class Tests
         await Next(ev, "finished");
         A.Eq("/docs", desk.CurrentPath);
         A.Eq(0, host.Queue.Count);
+        await host.DisposeAsync(); // stop the agent and flush before closing the log
         audit.Dispose();
-        Directory.Delete(dir, true);
+        Cleanup(dir);
     }
 
     public static async Task T_Host_Watchdog_Stops_Runaway_Goal()
@@ -585,9 +604,10 @@ public static class Tests
         host.Say("README 열고 뒤로 가서 mac 폴더 열어줘");
         await Next(ev, "finished");
         A.True(desk.CurrentPath != "/mac", "stopped before the goal completed");
-        A.Contains(File.ReadAllText(audit.CurrentFile!), "\"type\":\"watchdog\"");
+        A.Contains(ReadAudit(audit), "\"type\":\"watchdog\"");
+        await host.DisposeAsync(); // stop the agent and flush before closing the log
         audit.Dispose();
-        Directory.Delete(dir, true);
+        Cleanup(dir);
     }
 
     public static async Task T_Audit_Chain_Across_Days_And_Screenshot_Hashes()
@@ -621,7 +641,7 @@ public static class Tests
         File.Copy(files[0], Path.Combine(dir, "audit-2026-12-14.jsonl"));
         var gap = AuditLog.VerifyDirectory(dir);
         A.True(gap.Any(r => !r.Ok && (r.Problem ?? "").Contains("previous day")), "an inserted or replaced day file breaks the cross-day link");
-        Directory.Delete(dir, true);
+        Cleanup(dir);
     }
 
     public static async Task T_Host_Restarts_A_Crashed_Agent()
@@ -638,9 +658,10 @@ public static class Tests
         A.Eq(null, host.Say("README 열고 뒤로 가서 mac 폴더 열어줘"));
         var fin = await Next(ev, "finished");
         A.Eq("/mac", desk.CurrentPath, "the restarted agent works: " + fin.ToJsonString());
-        A.Contains(File.ReadAllText(audit.CurrentFile!), "\"type\":\"agent_restart\"");
+        A.Contains(ReadAudit(audit), "\"type\":\"agent_restart\"");
+        await host.DisposeAsync(); // stop the agent and flush before closing the log
         audit.Dispose();
-        Directory.Delete(dir, true);
+        Cleanup(dir);
     }
 
     // ------------------------------------------------------------------ jpeg
