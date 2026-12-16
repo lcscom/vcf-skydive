@@ -1,0 +1,384 @@
+  // Skydive VCF Console 설정. 관리자가 %ProgramData%\SkydiveVCF\console.json 으로 배포하면 이 파일보다 우선합니다.
+  // (사용자 쓰기 권한이 없는 위치에 두어야 사용자 프로세스가 LLM 주소·허용 목록을 바꿀 수 없습니다.)
+{
+  "llm": {
+    "baseUrl": "https://pais.vcf.local/v1",
+    "model": "qwen4-35b-a3b",
+    "api": "openai",
+    "reasoningEffort": "low",
+    "caFile": "",
+    "noProxy": true,
+    "allowInsecureHttp": false,
+    "sendScreenshot": false,
+    "maxSteps": 30,
+    "maxTokens": 1024,
+    "contextChars": 120000,
+    "settleMaxMs": 4000,
+    "credentialTarget": "SkydiveVCF/llm-api-key"
+  },
+  "stt": {
+    "baseUrl": "",
+    "model": "whisper-large-v3",
+    "language": "ko",
+    "credentialTarget": ""
+  },
+  "network": {
+    "allowedHosts": [
+      ".vcf.local",
+      "10.0.0.0/8",
+      "172.16.0.0/12",
+      "192.168.0.0/16"
+    ],
+    "blockUnknownBrowserHosts": true,
+    "requirePrivateLlm": true,
+    "llmHosts": []
+  },
+  "profile": {
+    "promptFile": "profiles\\vcf-ans.prompt.md",
+    "riskyWordsFile": "profiles\\vcf-ans.risky.txt"
+  },
+  "apps": {
+    "allowedProcesses": [
+      "msedge",
+      "chrome"
+    ],
+    "browserProcesses": [
+      "msedge",
+      "chrome",
+      "firefox",
+      "brave"
+    ],
+    "extraBlockedProcesses": [],
+    "launchers": {
+      "VCF Browser": {
+        "path": "%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe",
+        "args": [
+          "--user-data-dir=%LOCALAPPDATA%\\SkydiveVCF\\vcf-browser",
+          "--force-renderer-accessibility",
+          "--no-first-run",
+          "--no-default-browser-check",
+          "--disable-sync",
+          "--new-window"
+        ],
+        "aliases": [
+          "Edge",
+          "Microsoft Edge",
+          "브라우저",
+          "VCF 브라우저",
+          "VCF Console Browser"
+        ]
+      }
+    }
+  },
+  "watch": {
+    "screenWatch": true,
+    "fps": 4
+  },
+  "audit": {
+    "enabled": true,
+    "dir": "%ProgramData%\\SkydiveVCF\\audit",
+    "logTypedText": false,
+    "syslog": "",
+    "redactPatterns": []
+  },
+  "operations": {
+    "readOnlyDefault": false,
+    "changeWindows": [],
+    "requireApprovalReason": true,
+    "fourEyesWords": [
+      "power off",
+      "shut down",
+      "shutdown",
+      "reboot",
+      "restart",
+      "delete",
+      "remove",
+      "decommission",
+      "destroy",
+      "upgrade",
+      "remediate",
+      "publish",
+      "evacuate",
+      "전원 끄기",
+      "종료",
+      "재부팅",
+      "재시작",
+      "삭제",
+      "제거",
+      "폐기",
+      "업그레이드"
+    ],
+    "approverAuth": "windows",
+    "approverGroup": "",
+    "goalTimeoutSec": 600,
+    "maxActionsPerGoal": 80,
+    "stopQueueOnFailure": true
+  },
+  "recording": {
+    "enabled": true,
+    "scope": "window",
+    "dir": "",
+    "maxWidth": 1600,
+    "quality": 60,
+    "beforeEachAction": true
+  },
+  "ui": {
+    "hotkey": "ctrl+alt+space",
+    "maxElements": 250,
+    "browserPath": "",
+    "alwaysOnTop": true,
+    "width": 460,
+    "height": 760,
+    "port": 0,
+    "confirmEveryAction": false
+  },
+  "endpoints": [
+    {
+      "name": "vCenter (관리)",
+      "url": "https://vc-mgmt-a.vcf.local/ui/",
+      "kind": "vcenter"
+    },
+    {
+      "name": "vCenter (워크로드)",
+      "url": "https://vc-wld01-a.vcf.local/ui/",
+      "kind": "vcenter"
+    },
+    {
+      "name": "VCF Operations",
+      "url": "https://ops-a.vcf.local/ui/",
+      "kind": "ops"
+    },
+    {
+      "name": "SDDC Manager",
+      "url": "https://sddcmanager-a.vcf.local/",
+      "kind": "sddc"
+    },
+    {
+      "name": "NSX (관리)",
+      "url": "https://nsx-mgmt-a.vcf.local/",
+      "kind": "nsx"
+    },
+    {
+      "name": "NSX (워크로드)",
+      "url": "https://nsx-wld01-a.vcf.local/",
+      "kind": "nsx"
+    },
+    {
+      "name": "Avi Controller",
+      "url": "https://avi-ctrl-a.vcf.local/",
+      "kind": "avi"
+    },
+    {
+      "name": "VCF Automation",
+      "url": "https://auto-a.vcf.local/",
+      "kind": "automation"
+    }
+  ],
+  "runbooks": [
+    {
+      "category": "점검 세트",
+      "name": "일일 인프라 점검 (6건)",
+      "readOnly": true,
+      "text": "일일 인프라 점검 세트를 큐로 실행합니다",
+      "steps": [
+        "vSphere Client에서 관리 vCenter 최상위의 Monitor > Issues and Alarms > Triggered Alarms를 열고 Critical과 Warning 경보를 개수와 함께 개체·경보 이름·시간으로 요약해줘. 아무것도 변경하지 마.",
+        "vSphere Client의 Hosts and Clusters에서 Not Responding, Disconnected, 유지보수 모드인 호스트를 모두 찾아 클러스터별로 알려줘. 변경은 하지 마.",
+        "VCF Operations에서 Alerts를 열고 Critical/Immediate 활성 알림을 최신순으로 상위 10개까지 대상 개체와 함께 요약해줘.",
+        "NSX Manager에서 Networking > Segments를 열고 상태가 Success가 아니거나 Down인 세그먼트를 이름과 연결된 게이트웨이와 함께 알려줘.",
+        "NSX Manager에서 System > Fabric > Nodes의 Edge Transport Nodes 탭을 열고 노드 상태가 Up이 아니거나 구성 상태가 Success가 아닌 Edge를 알려줘.",
+        "Avi Controller에서 Applications > Virtual Services를 열고 Health Score가 70 미만이거나 Down인 Virtual Service를 이름, VIP, 상태와 함께 알려줘."
+      ]
+    },
+    {
+      "category": "점검 세트",
+      "name": "주간 만료 점검 (3건)",
+      "readOnly": true,
+      "text": "주간 인증서·암호 만료 점검 세트를 큐로 실행합니다",
+      "steps": [
+        "VCF Operations의 Fleet Management > Certificates에서 VCF Management와 VCF Instances 패널을 모두 확인해 90일 이내에 만료되는 인증서의 구성요소와 만료일을 알려줘. 목록이 여러 페이지면 모두 넘겨 봐.",
+        "VCF Operations의 Fleet Management > Passwords에서 만료 임박이거나 상태가 정상이 아닌 계정을 구성요소별로 알려줘. Update·Remediate는 누르지 마.",
+        "Avi Controller에서 Templates의 SSL/TLS Certificates 목록을 열고 60일 이내 만료되는 인증서를 알려줘."
+      ]
+    },
+    {
+      "category": "vCenter 점검",
+      "name": "트리거된 경보 요약",
+      "readOnly": true,
+      "text": "vSphere Client에서 {{vCenter:관리 vCenter}} 최상위의 Monitor > Issues and Alarms > Triggered Alarms를 열고 Critical과 Warning 경보를 개수와 함께 개체·경보 이름·시간으로 요약해줘. 아무것도 변경하지 마."
+    },
+    {
+      "category": "vCenter 점검",
+      "name": "응답 없는 호스트 찾기",
+      "readOnly": true,
+      "text": "vSphere Client의 Hosts and Clusters에서 Not Responding, Disconnected, 유지보수 모드인 호스트를 모두 찾아 클러스터별로 알려줘. 변경은 하지 마."
+    },
+    {
+      "category": "vCenter 점검",
+      "name": "데이터스토어 사용률",
+      "readOnly": true,
+      "text": "vSphere Client의 Storage 보기에서 데이터스토어 목록을 사용률 기준으로 정렬하고 {{임계치(%):80}}% 이상인 데이터스토어의 이름, 용량, 여유 공간을 알려줘."
+    },
+    {
+      "category": "vCenter 점검",
+      "name": "vSAN 상태(Skyline Health)",
+      "readOnly": true,
+      "text": "vSphere Client에서 {{클러스터:mgmt-cluster-01}} 클러스터의 Monitor > vSAN > Skyline Health를 열고 빨간색·노란색 항목을 그룹별로 요약해줘."
+    },
+    {
+      "category": "vCenter 점검",
+      "name": "클러스터 이미지 규정 준수(vLCM)",
+      "readOnly": true,
+      "text": "vSphere Client에서 {{클러스터:wld01-cluster-01}} 클러스터의 Updates > Image를 열고 이미지 규정 준수(Compliance) 상태와 규정을 벗어난 호스트를 알려줘. Remediate는 누르지 마."
+    },
+    {
+      "category": "vCenter 점검",
+      "name": "최근 실패한 작업",
+      "readOnly": true,
+      "text": "vSphere Client 아래쪽 Recent Tasks와 Monitor > Tasks에서 최근 24시간 실패한 작업을 이름, 대상, 시간, 오류 메시지로 알려줘."
+    },
+    {
+      "category": "vCenter 점검",
+      "name": "스냅샷 오래된 VM",
+      "readOnly": true,
+      "text": "vSphere Client의 VMs and Templates에서 스냅샷이 있는 VM을 찾고, 스냅샷 생성일이 {{기간(일):7}}일보다 오래된 VM 이름과 스냅샷 이름을 알려줘."
+    },
+    {
+      "category": "vCenter 작업",
+      "name": "호스트 유지보수 모드 진입",
+      "readOnly": false,
+      "text": "vSphere Client에서 {{호스트:esx-05a.vcf.local}} 호스트를 찾아 Enter Maintenance Mode 대화상자를 열고 옵션을 보여준 뒤 OK 누르기 직전에 멈춰줘."
+    },
+    {
+      "category": "vCenter 작업",
+      "name": "VM 전원 끄기(게스트 종료)",
+      "readOnly": false,
+      "text": "vSphere Client에서 {{VM:test-vm-01}} VM을 찾아 Power > Shut Down Guest OS를 선택하고 확인 대화상자에서 멈춰줘. 완료 후 전원 상태를 검증해줘."
+    },
+    {
+      "category": "VCF Operations",
+      "name": "활성 알림 상위",
+      "readOnly": true,
+      "text": "VCF Operations에서 Alerts를 열고 Critical/Immediate 활성 알림을 최신순으로 상위 {{개수:10}}개까지 대상 개체와 함께 요약해줘."
+    },
+    {
+      "category": "VCF Operations",
+      "name": "인증서 만료 확인",
+      "readOnly": true,
+      "text": "VCF Operations의 Fleet Management > Certificates에서 VCF Management와 VCF Instances 패널을 모두 확인해 {{기간(일):90}}일 이내에 만료되는 인증서의 구성요소와 만료일을 알려줘. 목록이 여러 페이지면 모두 넘겨 봐."
+    },
+    {
+      "category": "VCF Operations",
+      "name": "암호 만료·상태 확인",
+      "readOnly": true,
+      "text": "VCF Operations의 Fleet Management > Passwords에서 만료 임박이거나 상태가 정상이 아닌 계정을 구성요소별로 알려줘. Update·Remediate는 누르지 마."
+    },
+    {
+      "category": "VCF Operations",
+      "name": "Lifecycle 업데이트 가능 여부",
+      "readOnly": true,
+      "text": "VCF Operations의 Fleet Management > Lifecycle에서 구성요소별 현재 버전과 사용 가능한 업데이트를 표로 알려줘."
+    },
+    {
+      "category": "VCF Operations",
+      "name": "워크로드 도메인 상태",
+      "readOnly": true,
+      "text": "VCF Operations의 Inventory에서 VCF Instance와 워크로드 도메인 목록을 열고 각 도메인의 상태와 버전을 알려줘."
+    },
+    {
+      "category": "VCF Operations",
+      "name": "클러스터 용량 여유",
+      "readOnly": true,
+      "text": "VCF Operations에서 {{클러스터:wld01-cluster-01}} 클러스터의 용량(Capacity) 화면을 열고 CPU·메모리·스토리지 남은 시간(Time Remaining)과 여유 용량을 알려줘."
+    },
+    {
+      "category": "SDDC Manager",
+      "name": "최근 실패 작업",
+      "readOnly": true,
+      "text": "SDDC Manager의 Tasks 패널에서 최근 실패한 작업을 이름, 시간, 실패 메시지와 함께 알려줘."
+    },
+    {
+      "category": "SDDC Manager",
+      "name": "워크로드 도메인·호스트 상태",
+      "readOnly": true,
+      "text": "SDDC Manager의 Inventory > Workload Domains와 Hosts에서 도메인별 상태와 비정상 호스트를 알려줘."
+    },
+    {
+      "category": "NSX 점검",
+      "name": "Down 상태 세그먼트",
+      "readOnly": true,
+      "text": "NSX Manager에서 Networking > Segments를 열고 상태가 Success가 아니거나 Down인 세그먼트를 이름과 연결된 게이트웨이와 함께 알려줘."
+    },
+    {
+      "category": "NSX 점검",
+      "name": "Edge 노드 상태",
+      "readOnly": true,
+      "text": "NSX Manager에서 System > Fabric > Nodes의 Edge Transport Nodes 탭을 열고 노드 상태가 Up이 아니거나 구성 상태가 Success가 아닌 Edge를 알려줘."
+    },
+    {
+      "category": "NSX 점검",
+      "name": "Tier-0 BGP 이웃 상태",
+      "readOnly": true,
+      "text": "NSX Manager에서 Networking > Tier-0 Gateways의 {{Tier-0:T0-GW-01}} 작업 메뉴에서 Generate BGP summary를 열고 Established가 아닌 이웃을 Edge별로 알려줘."
+    },
+    {
+      "category": "NSX 점검",
+      "name": "미게시 DFW 변경 확인",
+      "readOnly": true,
+      "text": "NSX Manager에서 Security > Distributed Firewall을 열고 게시(Publish)되지 않은 변경이 있는지, 있다면 어떤 정책·규칙인지 알려줘. Publish는 누르지 마."
+    },
+    {
+      "category": "NSX 점검",
+      "name": "DFW 규칙 검색",
+      "readOnly": true,
+      "text": "NSX Manager의 Distributed Firewall에서 '{{검색어:10.10.10.0}}'로 규칙을 검색해 정책 이름, 규칙 이름, 소스, 대상, 서비스, 동작을 표로 알려줘."
+    },
+    {
+      "category": "NSX 작업",
+      "name": "세그먼트 생성",
+      "readOnly": false,
+      "text": "NSX Manager에서 Networking > Segments > Add Segment로 이름 '{{세그먼트 이름:web-seg-01}}', 연결 게이트웨이 '{{Tier-1 게이트웨이:T1-GW-01}}', 서브넷 '{{게이트웨이 CIDR:10.10.10.1/24}}'로 입력하고 Save를 눌러 승인을 받은 뒤, 목록에서 상태를 검증해줘."
+    },
+    {
+      "category": "NSX 작업",
+      "name": "DFW 규칙 추가",
+      "readOnly": false,
+      "text": "NSX Manager의 Distributed Firewall에서 '{{정책:App-Web}}' 정책에 규칙 이름 '{{규칙 이름:allow-web-to-app-8443}}', 소스 그룹 '{{소스 그룹:grp-web}}', 대상 그룹 '{{대상 그룹:grp-app}}', 서비스 '{{서비스:HTTPS-8443}}'(없으면 알려줘), 동작 Allow로 규칙을 추가하고 Publish 승인을 받은 뒤 게시 상태를 검증해줘."
+    },
+    {
+      "category": "Avi 점검",
+      "name": "Virtual Service 상태",
+      "readOnly": true,
+      "text": "Avi Controller에서 Applications > Virtual Services를 열고 Health Score가 {{임계치:70}} 미만이거나 Down인 Virtual Service를 이름, VIP, 상태와 함께 알려줘."
+    },
+    {
+      "category": "Avi 점검",
+      "name": "Pool 서버 다운 확인",
+      "readOnly": true,
+      "text": "Avi Controller에서 Applications > Pools를 열고 Down 서버가 있는 Pool과 해당 서버 IP를 알려줘."
+    },
+    {
+      "category": "Avi 점검",
+      "name": "Service Engine 상태",
+      "readOnly": true,
+      "text": "Avi Controller에서 Infrastructure의 Service Engine 목록을 열고 상태가 정상이 아닌 SE와 소속 SE Group을 알려줘."
+    },
+    {
+      "category": "Avi 점검",
+      "name": "최근 알림",
+      "readOnly": true,
+      "text": "Avi Controller에서 Operations > Alerts를 열고 최근 24시간 High 이상 알림을 요약해줘."
+    },
+    {
+      "category": "Avi 점검",
+      "name": "인증서 만료",
+      "readOnly": true,
+      "text": "Avi Controller에서 Templates의 SSL/TLS Certificates 목록을 열고 {{기간(일):60}}일 이내 만료되는 인증서를 알려줘."
+    },
+    {
+      "category": "Avi 작업",
+      "name": "Pool 서버 비활성화",
+      "readOnly": false,
+      "text": "Avi Controller에서 '{{Pool:pool-web-01}}' Pool의 서버 '{{서버 IP:10.20.30.11}}'을 Disable 하는 단계까지 진행해 승인을 받고, 완료 후 서버 상태를 검증해줘."
+    }
+  ]
+}

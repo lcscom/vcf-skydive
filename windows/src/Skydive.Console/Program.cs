@@ -1,0 +1,548 @@
+using System.Net;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.Logging;
+using Skydive;
+using Skydive.Console;
+using Skydive.Policy;
+
+// Skydive VCF Console — entry point.
+//   SkydiveVcf.exe                     normal start (Windows): agent + HUD window
+//   SkydiveVcf.exe --sim               simulated desktop (any OS; demo and tests)
+//   SkydiveVcf.exe --config <file>     explicit console.json
+//   SkydiveVcf.exe --no-hud            do not open the HUD window (prints its URL to the log)
+//   SkydiveVcf.exe --port <n>          fixed loopback port for the HUD
+//   SkydiveVcf.exe --verify-audit <f>  check an audit file's hash chain and exit (0 = intact)
+//   SkydiveVcf.exe --check-config      validate the config (and LLM DNS) and exit
+
+var argv = args.ToList();
+string? Arg(string name) { int i = argv.IndexOf(name); return i >= 0 && i + 1 < argv.Count ? argv[i + 1] : null; }
+bool Flag(string name) => argv.Contains(name);
+
+var baseDir = AppContext.BaseDirectory;
+var logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) is { Length: > 0 } la ? la : Path.GetTempPath(), "SkydiveVCF", "logs");
+Directory.CreateDirectory(logDir);
+var logFile = new FileLog(Path.Combine(logDir, "console.log"));
+void Log(string s) => logFile.Write(s);
+
+if (Arg("--verify-audit") is { } auditPath)
+{
+    // A folder: every day file in order, the links between days and every screenshot's hash.
+    if (Directory.Exists(auditPath))
+    {
+        var results = AuditLog.VerifyDirectory(auditPath);
+        foreach (var r in results)
+            Console.WriteLine(r.Ok ? $"OK      {Path.GetFileName(r.File)}: {r.Lines} lines, {r.Shots} screenshots" : $"FAILED  {Path.GetFileName(r.File)}: {r.Problem}");
+        bool all = results.Count > 0 && results.All(r => r.Ok);
+        Console.WriteLine(all ? $"OK: {results.Count} day files, chain intact across days" : results.Count == 0 ? "no audit files" : "FAILED");
+        return all ? 0 : 1;
+    }
+    var (ok, lines, problem) = AuditLog.Verify(auditPath);
+    Console.WriteLine(ok ? $"OK: {lines} lines, hash chain intact" : $"FAILED after {lines} lines: {problem}");
+    return ok ? 0 : 1;
+}
+
+if (Flag("--selftest"))
+{
+    // Real-machine check without an LLM (see SelfTest.cs): exit code = failed checks.
+    if (!OperatingSystem.IsWindows()) { Console.WriteLine("--selftest runs on Windows only"); return 2; }
+    WindowsPlatform.EnableDpiAwareness();
+    ConsoleConfig stCfg;
+    try { stCfg = ConsoleConfig.LoadDefault(baseDir, Arg("--config")); }
+    catch (Exception) { stCfg = new ConsoleConfig(); }
+    var outDir = Arg("--selftest-out") ?? Path.Combine(Path.GetFullPath(Path.Combine(logDir, "..")), "selftest", DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+    var failedChecks = await new SelfTest(stCfg, outDir, s => { Log(s); Console.WriteLine(s); }).RunAsync(baseDir);
+    Console.WriteLine($"{(failedChecks == 0 ? "PASS" : $"FAILED {failedChecks}")} — {Path.Combine(outDir, "report.html")}");
+    return failedChecks;
+}
+
+bool sim = Flag("--sim") || !OperatingSystem.IsWindows();
+if (OperatingSystem.IsWindows()) WindowsPlatform.EnableDpiAwareness();
+
+// One console per user session.
+using var instance = new Mutex(true, $@"Local\SkydiveVCF-{Environment.UserName}", out var firstInstance);
+if (!firstInstance && !Flag("--check-config"))
+{
+    if (OperatingSystem.IsWindows()) WindowsPlatform.BringExistingHudToFront();
+    return 0;
+}
+
+ConsoleConfig cfg;
+var configErrors = new List<string>();
+var configWarnings = new List<string>();
+try
+{
+    cfg = ConsoleConfig.LoadDefault(baseDir, Arg("--config"));
+    (configErrors, configWarnings) = cfg.Validate(baseDir);
+}
+catch (Exception ex)
+{
+    cfg = new ConsoleConfig();
+    configErrors.Add("console.json을 읽을 수 없습니다: " + ex.Message);
+}
+Log($"start v{Assembly.GetExecutingAssembly().GetName().Version} sim={sim} config={cfg.SourcePath ?? "-"} errors={configErrors.Count}");
+foreach (var e in configErrors) Log("config error: " + e);
+
+if (Flag("--check-config"))
+{
+    if (await cfg.CheckLlmEndpointAsync() is { } dns) configErrors.Add(dns);
+    foreach (var e in configErrors) Console.WriteLine("ERROR   " + e);
+    foreach (var w in configWarnings) Console.WriteLine("WARNING " + w);
+    Console.WriteLine(configErrors.Count == 0 ? $"OK: {cfg.SourcePath}" : "config has errors");
+    return configErrors.Count == 0 ? 0 : 1;
+}
+
+// Audit trail: the managed directory, or the user's profile if it is not writable.
+AuditLog? audit = null;
+if (cfg.Audit.Enabled)
+{
+    foreach (var dir in new[] { ConsoleConfig.ResolvePath(cfg.Audit.Dir, baseDir), Path.Combine(logDir, "..", "audit") })
+    {
+        try
+        {
+            audit = new AuditLog(Path.GetFullPath(dir));
+            // The config's hash makes every change to the managed settings visible in the trail.
+            string? cfgSha = cfg.SourcePath != null && File.Exists(cfg.SourcePath) ? Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(cfg.SourcePath))).ToLowerInvariant() : null;
+            if (audit.Write("console_start", ("version", Assembly.GetExecutingAssembly().GetName().Version?.ToString()), ("sim", sim), ("config", cfg.SourcePath), ("configSha256", cfgSha))) break;
+            audit.Dispose();
+            audit = null;
+        }
+        catch (Exception) { audit = null; }
+        configWarnings.Add($"감사 로그 폴더에 쓸 수 없습니다: {dir}");
+    }
+    if (audit == null) configErrors.Add("감사 로그를 기록할 수 없어 에이전트를 시작하지 않습니다 (audit.dir 권한 확인)");
+}
+
+// Desktop: UI Automation on Windows, the simulator elsewhere or with --sim.
+IPlatform platform = !sim && OperatingSystem.IsWindows() ? new WindowsPlatform(cfg) : new SimPlatform();
+configWarnings.AddRange(platform.Warnings);
+
+string agentPath = Environment.GetEnvironmentVariable("SKYDIVE_AGENT_PATH") is { Length: > 0 } envAgent && sim
+    ? envAgent
+    : Path.Combine(baseDir, OperatingSystem.IsWindows() ? "skydive-agent.exe" : "skydive-agent");
+
+string? ReadKey() => platform.ReadKey(cfg.Llm.CredentialTarget);
+
+var host = new ConsoleHost(cfg, baseDir, platform.Desktop, audit, ReadKey, agentPath, Log);
+host.Errors.AddRange(configErrors);
+host.Warnings.AddRange(configWarnings);
+host.TargetInfo = _ => platform.TargetInfo();
+if (!platform.IsSimulator) host.VerifyApprover = (caption, message, group) => platform.VerifyApprover(caption, message, group);
+if (cfg.Operations.ApproverAuth == "windows" && platform.IsSimulator)
+    host.Warnings.Add("시뮬레이터에서는 2차 승인자 Windows 인증을 쓸 수 없어 입력한 ID로 기록합니다");
+
+// The managed config decides the LLM endpoint, the allowlists and the approval rules: ordinary users must not
+// be able to change it. A config next to the executable (portable / test use) only warns.
+if (cfg.SourcePath != null && !platform.IsSimulator)
+{
+    var writable = platform.ConfigWritableBy(cfg.SourcePath);
+    var managed = cfg.SourcePath.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), StringComparison.OrdinalIgnoreCase);
+    foreach (var w in writable)
+        (managed ? host.Errors : host.Warnings).Add($"설정 파일을 일반 사용자가 바꿀 수 있습니다 — {w} (install.ps1이 권한을 바로잡습니다)");
+}
+platform.Wire(host);
+
+// Real-time copy of the audit trail to the SIEM.
+SyslogForwarder? syslog = null;
+if (audit != null && !string.IsNullOrWhiteSpace(cfg.Audit.Syslog))
+{
+    try
+    {
+        syslog = new SyslogForwarder(cfg.Audit.Syslog);
+        audit.Forward = syslog.Enqueue;
+        Log("audit → syslog " + syslog.Target);
+    }
+    catch (ArgumentException ex) { host.Errors.Add(ex.Message); }
+}
+host.History = new CommandHistory(Path.GetFullPath(Path.Combine(logDir, "..", "history.json")));
+
+// Screenshot trail: a picture of every step, in the audit folder unless configured elsewhere.
+if (cfg.Recording.Enabled && audit != null && platform.CreateCapture(cfg) is { } capture)
+{
+    var shotsRoot = string.IsNullOrWhiteSpace(cfg.Recording.Dir) ? Path.Combine(audit.Directory, "shots") : ConsoleConfig.ResolvePath(cfg.Recording.Dir, baseDir);
+    try
+    {
+        host.Recorder = new ShotRecorder(shotsRoot, audit.SessionId, capture, audit,
+            new ShotRecorder.Options(Math.Clamp(cfg.Recording.MaxWidth, 640, 3840), Math.Clamp(cfg.Recording.Quality, 20, 95)));
+        Log("screenshots → " + host.Recorder.SessionDir);
+    }
+    catch (Exception ex) { host.Warnings.Add("스크린샷 폴더를 만들 수 없습니다: " + ex.Message); }
+}
+
+// ---------------------------------------------------------------- HUD web server (loopback only)
+var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+int port = int.TryParse(Arg("--port"), out var p) ? p : cfg.Ui.Port;
+var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { ContentRootPath = baseDir, Args = Array.Empty<string>() });
+builder.Logging.ClearProviders();
+builder.WebHost.ConfigureKestrel(k =>
+{
+    k.Listen(IPAddress.Loopback, port);
+    k.AddServerHeader = false;
+    k.Limits.MaxRequestBodySize = 25 * 1024 * 1024; // voice clips
+});
+var app = builder.Build();
+string origin = "";
+
+IResult Resource(string name, string type)
+{
+    using var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("wwwroot/" + name);
+    if (s == null) return Results.NotFound();
+    using var ms = new MemoryStream();
+    s.CopyTo(ms);
+    return Results.Bytes(ms.ToArray(), type);
+}
+
+void ConfigureApp(WebApplication app)
+{
+    // Every API call: the per-launch token, a loopback Host header (DNS rebinding) and no foreign Origin (CSRF).
+    app.Use(async (ctx, next) =>
+    {
+        var req = ctx.Request;
+        var hostHeader = req.Host.Host;
+        if (hostHeader is not ("127.0.0.1" or "localhost"))
+        {
+            ctx.Response.StatusCode = 421;
+            return;
+        }
+        if (req.Path.StartsWithSegments("/api"))
+        {
+            var t = req.Headers["X-Skydive-Token"].FirstOrDefault() ?? req.Query["t"].FirstOrDefault();
+            if (t == null || !CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(t), Encoding.ASCII.GetBytes(token)))
+            {
+                ctx.Response.StatusCode = 401;
+                return;
+            }
+            var o = req.Headers.Origin.FirstOrDefault();
+            if (o != null && o != origin && o != origin.Replace("127.0.0.1", "localhost"))
+            {
+                ctx.Response.StatusCode = 403;
+                return;
+            }
+        }
+        ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
+        ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
+        ctx.Response.Headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'";
+        await next();
+    });
+
+    app.MapGet("/", () => Resource("index.html", "text/html; charset=utf-8"));
+    app.MapGet("/app.js", () => Resource("app.js", "text/javascript; charset=utf-8"));
+    app.MapGet("/app.css", () => Resource("app.css", "text/css; charset=utf-8"));
+    app.MapGet("/icon.svg", () => Resource("icon.svg", "image/svg+xml"));
+
+    app.MapGet("/api/status", () =>
+    {
+        var allow = cfg.BrowserAllowlist();
+        return Results.Json(new
+        {
+            version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3),
+            sim,
+            state = host.AgentState,
+            model = host.Model ?? cfg.Llm.Model,
+            llm = ConsoleHost.HostOf(cfg.Llm.BaseUrl),
+            keyPresent = host.KeyPresent,
+            stt = !string.IsNullOrEmpty(cfg.Stt.BaseUrl),
+            supervised = cfg.Ui.ConfirmEveryAction,
+            hotkey = cfg.Ui.Hotkey,
+            config = cfg.SourcePath,
+            auditDir = audit?.Directory,
+            auditFile = audit?.CurrentFile,
+            allowedHosts = allow.Patterns,
+            hooks = platform.HooksInstalled,
+            screenWatch = platform.ScreenWatchRunning,
+        recording = host.Recorder?.SessionDir,
+        readOnly = host.ReadOnly,
+        changeWindowOpen = host.ChangeWindowOpen,
+        changeWindow = host.ChangeWindowText,
+        requireReason = cfg.Operations.RequireApprovalReason,
+        approverAuth = host.ApproverVerifiedByWindows ? "windows" : "id",
+        approverGroup = cfg.Operations.ApproverGroup,
+        goalTimeoutSec = cfg.Operations.GoalTimeoutSec,
+        maxActions = cfg.Operations.MaxActionsPerGoal,
+        queue = host.Queue,
+        queuePaused = host.QueuePaused,
+        syslog = syslog == null ? null : new { target = syslog.Target, sent = syslog.Sent, failed = syslog.Failed, error = syslog.LastError },
+        user = Environment.UserName,
+            errors = host.Errors,
+            warnings = host.Warnings,
+            endpoints = cfg.Endpoints.Select((e, i) => new { i, e.Name, e.Kind, host = Uri.TryCreate(e.Url, UriKind.Absolute, out var u) ? u.Host : e.Url }),
+            runbooks = cfg.Runbooks.Select((r, i) => new { i, r.Name, r.Category, r.Text, r.ReadOnly, r.Steps }),
+        });
+    });
+
+    app.MapGet("/api/shot", (HttpRequest r) =>
+    {
+        var name = r.Query["name"].FirstOrDefault() ?? "";
+        return host.Recorder?.PathOf(name) is { } path ? Results.File(path, "image/jpeg") : Results.NotFound();
+    });
+    app.MapGet("/api/timeline", async () =>
+    {
+        var html = await host.TimelineHtmlAsync(n => $"/api/shot?name={Uri.EscapeDataString(n)}&t={token}");
+        return html == null ? Results.NotFound(new { error = "스크린샷 기록이 꺼져 있습니다" }) : Results.Content(html, "text/html; charset=utf-8");
+    });
+    app.MapPost("/api/timeline/open", async () =>
+    {
+        if (host.Recorder is not { } rec) return Results.NotFound(new { error = "스크린샷 기록이 꺼져 있습니다" });
+        await host.WriteTimelineFileAsync();
+        var file = Path.Combine(rec.SessionDir, "timeline.html");
+        try { platform.OpenFile(file); } catch (Exception ex) { return Results.BadRequest(new { error = ex.Message }); }
+        return Results.Json(new { file });
+    });
+
+    app.MapGet("/api/events", async (HttpContext ctx) =>
+    {
+        ctx.Response.Headers.ContentType = "text/event-stream";
+        ctx.Response.Headers.CacheControl = "no-cache";
+        var (reader, unsubscribe) = host.Subscribe();
+        try
+        {
+            await ctx.Response.WriteAsync(": connected\n\n", ctx.RequestAborted);
+            await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+            while (!ctx.RequestAborted.IsCancellationRequested)
+            {
+                var read = reader.WaitToReadAsync(ctx.RequestAborted).AsTask();
+                if (await Task.WhenAny(read, Task.Delay(15_000, ctx.RequestAborted)) != read)
+                {
+                    await ctx.Response.WriteAsync(": ping\n\n", ctx.RequestAborted);
+                    await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+                    continue;
+                }
+                if (!await read) break;
+                while (reader.TryRead(out var line)) await ctx.Response.WriteAsync("data: " + line + "\n\n", ctx.RequestAborted);
+                await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+            }
+        }
+        catch (OperationCanceledException) { }
+        finally { unsubscribe(); }
+    });
+
+    static async Task<JsonObject> Body(HttpRequest r)
+    {
+        try { return JsonNode.Parse(await new StreamReader(r.Body).ReadToEndAsync()) as JsonObject ?? new JsonObject(); }
+        catch (Exception) { return new JsonObject(); }
+    }
+
+    app.MapPost("/api/say", async (HttpRequest r) =>
+    {
+        var b = await Body(r);
+        var err = host.Say(b["text"]?.GetValue<string>() ?? "");
+        return err == null ? Results.Ok() : Results.BadRequest(new { error = err });
+    });
+    app.MapPost("/api/queue", async (HttpRequest r) =>
+    {
+        var b = await Body(r);
+        var err = host.Enqueue(b["text"]?.GetValue<string>() ?? "");
+        return err == null ? Results.Ok() : Results.BadRequest(new { error = err });
+    });
+    app.MapPost("/api/queue/clear", () => { host.ClearQueue(); return Results.Ok(); });
+    app.MapPost("/api/queue/resume", () => { host.ResumeQueue(); return Results.Ok(); });
+    app.MapPost("/api/queue/remove", async (HttpRequest r) => { host.RemoveQueued((await Body(r))["index"]?.GetValue<int>() ?? -1); return Results.Ok(); });
+    app.MapPost("/api/mode", async (HttpRequest r) =>
+    {
+        var b = await Body(r);
+        host.SetReadOnly(b["readOnly"]?.GetValue<bool>() ?? false);
+        return Results.Ok();
+    });
+    app.MapGet("/api/history", () => Results.Json(host.History?.Items.Take(100).Select(i => new { i.Text, i.Favorite, i.Count, lastUsed = i.LastUsed.ToString("MM-dd HH:mm") })));
+    app.MapPost("/api/history/fav", async (HttpRequest r) =>
+    {
+        var b = await Body(r);
+        host.History?.SetFavorite(b["text"]?.GetValue<string>() ?? "", b["favorite"]?.GetValue<bool>() ?? true);
+        return Results.Ok();
+    });
+    app.MapGet("/api/report.md", async () =>
+    {
+        var md = await host.ReportMarkdownAsync();
+        return md == null ? Results.NotFound(new { error = "감사 로그가 꺼져 있습니다" })
+            : Results.File(Encoding.UTF8.GetBytes(md), "text/markdown; charset=utf-8", $"skydive-report-{DateTime.Now:yyyyMMdd-HHmm}.md");
+    });
+    app.MapPost("/api/report/open", async () =>
+    {
+        if (await host.ReportMarkdownAsync() == null || host.Recorder is not { } rec) return Results.NotFound(new { error = "스크린샷 기록이 꺼져 있습니다" });
+        var file = Path.Combine(rec.SessionDir, "report.md");
+        try { platform.OpenFile(file); } catch (Exception ex) { return Results.BadRequest(new { error = ex.Message }); }
+        return Results.Json(new { file });
+    });
+    app.MapPost("/api/warmup", () => { host.WarmUp(); return Results.Ok(); });
+    app.MapPost("/api/stop", () => { host.Stop(); return Results.Ok(); });
+    app.MapPost("/api/reset", () => { host.Reset(); return Results.Ok(); });
+    app.MapPost("/api/confirm", async (HttpRequest r) =>
+    {
+        var b = await Body(r);
+        var id = b["id"]?.GetValue<string>() ?? "";
+        var approved = b["approved"]?.GetValue<bool>() ?? false;
+        var err = await host.AnswerAsync(id, approved, b["reason"]?.GetValue<string>(), b["approver"]?.GetValue<string>());
+        return err == null ? Results.Ok() : Results.BadRequest(new { error = err });
+    });
+    app.MapPost("/api/restart", async () => Results.Json(new { ok = await host.StartAgentAsync() }));
+    app.MapPost("/api/open", async (HttpRequest r) =>
+    {
+        var b = await Body(r);
+        int i = b["index"]?.GetValue<int>() ?? -1;
+        if (i < 0 || i >= cfg.Endpoints.Count) return Results.BadRequest(new { error = "알 수 없는 콘솔" });
+        var ep = cfg.Endpoints[i];
+        var url = UrlInfo.Parse(ep.Url);
+        if (BrowserPolicy.Evaluate(url, cfg.BrowserAllowlist(), true).Verdict != UrlVerdict.Allowed)
+            return Results.BadRequest(new { error = $"{ep.Url} 은(는) 허용 목록 밖입니다" });
+        audit?.Write("open_console", ("name", ep.Name), ("url", ep.Url));
+        if (platform.OpenUrl(ep.Url) is { } openError) return Results.BadRequest(new { error = openError });
+        host.Publish("log", new JsonObject { ["level"] = "info", ["message"] = $"{ep.Name} 열기 → {ep.Url}" });
+        return Results.Ok();
+    });
+    app.MapPost("/api/key", async (HttpRequest r) =>
+    {
+        var b = await Body(r);
+        var key = (b["key"]?.GetValue<string>() ?? "").Trim();
+        try
+        {
+            if (key.Length == 0) platform.DeleteKey(cfg.Llm.CredentialTarget);
+            else platform.WriteKey(cfg.Llm.CredentialTarget, key);
+        }
+        catch (InvalidOperationException ex) { return Results.BadRequest(new { error = ex.Message }); }
+        audit?.Write(key.Length == 0 ? "api_key_deleted" : "api_key_set", ("target", cfg.Llm.CredentialTarget));
+        return Results.Json(new { ok = await host.StartAgentAsync() });
+    });
+    app.MapPost("/api/stt", async (HttpRequest r) =>
+    {
+        if (string.IsNullOrEmpty(cfg.Stt.BaseUrl)) return Results.BadRequest(new { error = "음성 인식 엔드포인트(stt.baseUrl)가 설정되지 않았습니다" });
+        using var ms = new MemoryStream();
+        await r.Body.CopyToAsync(ms);
+        if (ms.Length < 1000) return Results.BadRequest(new { error = "녹음이 너무 짧습니다" });
+        string? key = cfg.Stt.CredentialTarget.Length > 0 ? platform.ReadKey(cfg.Stt.CredentialTarget) : ReadKey();
+        try
+        {
+            var text = await Stt.TranscribeAsync(cfg, baseDir, ms.ToArray(), r.ContentType ?? "audio/webm", key);
+            return Results.Json(new { text });
+        }
+        catch (Exception ex)
+        {
+            return Results.BadRequest(new { error = "음성 인식 실패: " + ex.Message });
+        }
+    });
+}
+
+ConfigureApp(app);
+
+try
+{
+    await app.StartAsync();
+}
+catch (IOException ex) when (port != 0)
+{
+    // The configured port is taken: fall back to any free loopback port.
+    Log($"port {port} unavailable ({ex.Message}); using a free port");
+    await app.DisposeAsync();
+    port = 0;
+    builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { ContentRootPath = baseDir, Args = Array.Empty<string>() });
+    builder.Logging.ClearProviders();
+    builder.WebHost.ConfigureKestrel(k => { k.Listen(IPAddress.Loopback, 0); k.AddServerHeader = false; k.Limits.MaxRequestBodySize = 25 * 1024 * 1024; });
+    app = builder.Build();
+    ConfigureApp(app);
+    await app.StartAsync();
+}
+var addr = app.Urls.FirstOrDefault() ?? $"http://127.0.0.1:{port}";
+var bound = new Uri(addr);
+origin = $"http://127.0.0.1:{bound.Port}";
+var hudUrl = $"{origin}/?t={token}";
+Log("HUD " + origin + " (token in the URL passed to the HUD window)");
+
+if (!Flag("--no-hud") && !platform.IsSimulator)
+{
+    if (await platform.OpenHudAsync(hudUrl) is { } hudError) { host.Errors.Add(hudError); Log(hudError); }
+}
+else
+{
+    Console.WriteLine("HUD: " + hudUrl);
+}
+
+await host.StartAgentAsync();
+
+var exit = new TaskCompletionSource();
+// Ctrl+C, SIGTERM and Windows shutdown arrive through the host's lifetime.
+app.Lifetime.ApplicationStopping.Register(() => exit.TrySetResult());
+// The console lives as long as its HUD window when there is one.
+_ = Task.Run(async () =>
+{
+    if (platform.IsSimulator || Flag("--no-hud")) return;
+    await Task.Delay(30_000);
+    while (true)
+    {
+        await Task.Delay(2000);
+        if (!platform.HudAlive) { exit.TrySetResult(); return; }
+    }
+});
+await exit.Task;
+await host.DisposeAsync();
+await app.StopAsync();
+platform.Dispose();
+if (syslog != null) { await syslog.FlushAsync(TimeSpan.FromSeconds(2)); await syslog.DisposeAsync(); }
+audit?.Dispose();
+return 0;
+
+/// <summary>Plain text log with rotation at 5 MB; never contains the API key or typed text.</summary>
+sealed class FileLog
+{
+    private readonly string _path;
+    private readonly object _lock = new();
+    public FileLog(string path) => _path = path;
+
+    public void Write(string line)
+    {
+        lock (_lock)
+        {
+            try
+            {
+                var fi = new FileInfo(_path);
+                if (fi.Exists && fi.Length > 5 * 1024 * 1024) File.Move(_path, _path + ".1", true);
+                File.AppendAllText(_path, $"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff} {line}\n");
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+}
+
+/// <summary>Speech to text through an OpenAI-compatible /audio/transcriptions endpoint (e.g. Whisper on PAIS).</summary>
+static class Stt
+{
+    public static async Task<string> TranscribeAsync(ConsoleConfig cfg, string baseDir, byte[] audio, string contentType, string? key)
+    {
+        var handler = new HttpClientHandler { UseProxy = !cfg.Llm.NoProxy };
+        if (!string.IsNullOrWhiteSpace(cfg.Llm.CaFile))
+        {
+            var bundle = new X509Certificate2Collection();
+            bundle.ImportFromPemFile(ConsoleConfig.ResolvePath(cfg.Llm.CaFile, baseDir));
+            handler.ServerCertificateCustomValidationCallback = (_, cert, _, errors) =>
+            {
+                if (errors == System.Net.Security.SslPolicyErrors.None) return true;
+                if (cert == null || (errors & ~System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors) != 0) return false;
+                using var chain = new X509Chain();
+                chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+                chain.ChainPolicy.CustomTrustStore.AddRange(bundle);
+                chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+                return chain.Build(cert);
+            };
+        }
+        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(60) };
+        using var form = new MultipartFormDataContent();
+        var file = new ByteArrayContent(audio);
+        file.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(contentType.Split(';')[0]);
+        form.Add(file, "file", contentType.Contains("wav") ? "speech.wav" : "speech.webm");
+        form.Add(new StringContent(cfg.Stt.Model), "model");
+        if (!string.IsNullOrEmpty(cfg.Stt.Language)) form.Add(new StringContent(cfg.Stt.Language), "language");
+        form.Add(new StringContent("json"), "response_format");
+        using var req = new HttpRequestMessage(HttpMethod.Post, cfg.Stt.BaseUrl.TrimEnd('/') + "/audio/transcriptions") { Content = form };
+        if (!string.IsNullOrEmpty(key)) req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", key);
+        using var resp = await http.SendAsync(req);
+        var body = await resp.Content.ReadAsStringAsync();
+        if (!resp.IsSuccessStatusCode) throw new InvalidOperationException($"HTTP {(int)resp.StatusCode}");
+        return (JsonNode.Parse(body)?["text"]?.GetValue<string>() ?? "").Trim();
+    }
+}

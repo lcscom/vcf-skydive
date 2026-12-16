@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Dependency-free test runner (no xunit/NUnit packages, so it runs on an offline build machine):
+       dotnet run with the project tests/Skydive.Tests and an optional name filter. Integration tests need SKYDIVE_AGENT_PATH and a
+       running mock-llm (scripts/test.sh / test.ps1 start one); they are skipped otherwise. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>Skydive.Tests</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Skydive.Shared\Skydive.Shared.csproj" />
+    <ProjectReference Include="..\..\src\Skydive.Windows\Skydive.Windows.csproj" />
+    <ProjectReference Include="..\..\src\Skydive.Console\Skydive.Console.csproj" />
+  </ItemGroup>
+</Project>

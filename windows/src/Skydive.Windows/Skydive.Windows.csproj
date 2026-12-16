@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Windows-only behaviour (UI Automation over COM, SendInput, low-level hooks, GDI capture, Credential
+       Manager) written against plain net8.0 with P/Invoke, so it compiles on any OS without the Windows
+       Desktop packs. Every entry point is guarded with OperatingSystem.IsWindows(). -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>Skydive.Windows</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- classic [ComImport] interop needs the built-in COM marshaller (on by default; stated for clarity) -->
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Skydive.Shared\Skydive.Shared.csproj" />
+  </ItemGroup>
+</Project>

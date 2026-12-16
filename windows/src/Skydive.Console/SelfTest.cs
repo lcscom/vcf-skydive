@@ -1,0 +1,401 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net;
+using System.Runtime.Versioning;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
+using Skydive.Policy;
+using Skydive.Windows;
+
+namespace Skydive.Console;
+
+/// <summary>
+/// <c>SkydiveVcf.exe --selftest</c>: proves on the real machine (an operator PC inside the bank, or a CI runner)
+/// that the Windows side works, without an LLM. A local test page shaped like an NSX segments screen (navigation,
+/// filter, data grid, "Add Segment" form, checkbox, password field, a covered button, a link to a host outside the
+/// allowlist) opens in the dedicated Edge profile; the console then observes and acts on it through UI Automation
+/// and SendInput exactly as the agent would, and the page reports what really happened. Every check gets a
+/// screenshot; the result is report.html + report.json (exit code = number of failed checks).
+/// </summary>
+[SupportedOSPlatform("windows")]
+public sealed class SelfTest
+{
+    public sealed record Check(string Name, bool Ok, string Detail, string? Shot, long Ms, bool Info = false);
+
+    private readonly ConsoleConfig _baseCfg;
+    private readonly string _outDir;
+    private readonly Action<string> _log;
+    private readonly ConcurrentQueue<string> _events = new();
+    private readonly List<Check> _checks = new();
+    private readonly string _pageToken = Guid.NewGuid().ToString("N")[..12];
+    private int _port;
+
+    public SelfTest(ConsoleConfig cfg, string outDir, Action<string> log)
+    {
+        _baseCfg = cfg;
+        _outDir = outDir;
+        _log = log;
+        Directory.CreateDirectory(outDir);
+    }
+
+    public async Task<int> RunAsync(string baseDir)
+    {
+        var started = DateTimeOffset.Now;
+        var app = StartPageServer();
+        await app.StartAsync();
+        _port = new Uri(app.Urls.First()).Port;
+        var pageUrl = $"http://127.0.0.1:{_port}/selftest/page?k={_pageToken}";
+
+        // A config for the test: the page's host is the only allowed host; a throw-away browser profile.
+        var cfg = ConsoleConfig.Parse(JsonSerializer.Serialize(_baseCfg, ConsoleConfig.JsonOptions));
+        cfg.Network.AllowedHosts = new() { "127.0.0.1" };
+        cfg.Network.BlockUnknownBrowserHosts = true;
+        var profile = Path.Combine(_outDir, "browser-profile");
+        var browser = HudWindow.FindBrowser(cfg.Ui.BrowserPath) ?? "msedge.exe";
+        cfg.Apps.Launchers = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["VCF Browser"] = new ConsoleConfig.Launcher
+            {
+                Path = browser,
+                Args = new() { "--user-data-dir=" + profile, "--force-renderer-accessibility", "--no-first-run", "--no-default-browser-check",
+                               "--disable-sync", "--disable-extensions", "--new-window", "--window-size=1280,900", "--window-position=20,20" },
+            },
+        };
+        using var audit = new AuditLog(Path.Combine(_outDir, "audit"));
+        using var platform = new WindowsPlatform(cfg);
+        var desk = (UiaDesktop)platform.Desktop;
+        var capture = platform.CreateCapture(cfg)!;
+        await using var shots = new ShotRecorder(Path.Combine(_outDir, "shots"), audit.SessionId, capture, audit, new ShotRecorder.Options(1400, 70));
+        audit.Write("selftest_start", ("version", typeof(SelfTest).Assembly.GetName().Version?.ToString()), ("browser", browser));
+
+        Observation obs = new();
+        async Task<Observation> Look(int settleMs = 1500)
+        {
+            await desk.WaitForSettleAsync((ulong)settleMs);
+            obs = await desk.ObserveAsync();
+            return obs;
+        }
+        Element? Find(string role, string label) => obs.Ui.FirstOrDefault(e => e.Role == role && e.Label.Contains(label, StringComparison.OrdinalIgnoreCase));
+        bool Saw(string ev, int ms = 3000)
+        {
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < ms)
+            {
+                if (_events.Contains(ev)) return true;
+                Thread.Sleep(50);
+            }
+            return false;
+        }
+        async Task Step(string name, Func<Task<(bool Ok, string Detail)>> body, bool info = false, double[]? highlight = null)
+        {
+            var sw = Stopwatch.StartNew();
+            (bool ok, string detail) r;
+            try { r = await body(); }
+            catch (Exception ex) { r = (false, ex.GetType().Name + ": " + ex.Message); }
+            var shot = shots.Shot("check", name, highlight);
+            _checks.Add(new Check(name, r.ok, r.detail, shot, sw.ElapsedMilliseconds, info));
+            _log($"[selftest] {(r.ok ? "PASS" : info ? "INFO" : "FAIL")} {name}: {r.detail}");
+            audit.Write("selftest_check", ("name", name), ("ok", r.ok), ("detail", r.detail), ("shot", shot));
+        }
+
+        await Step("전용 브라우저 실행", async () =>
+        {
+            UiaDesktop.Launch(cfg.Apps.Launchers["VCF Browser"], pageUrl);
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 30_000)
+            {
+                await Task.Delay(700);
+                await Look(500);
+                if (Find("button", "Add Segment") != null) return (true, $"{obs.App} · {sw.ElapsedMilliseconds} ms");
+            }
+            return (false, $"30초 안에 시험 페이지를 읽지 못했습니다 (대상: {obs.App}, 메모: {obs.Note})");
+        });
+
+        await Step("UI Automation 관측", async () =>
+        {
+            var sw = Stopwatch.StartNew();
+            await Look();
+            var took = sw.ElapsedMilliseconds;
+            var need = new (string Role, string Label)[] { ("button", "Add Segment"), ("textfield", "Filter"), ("link", "Segments"), ("checkbox", "Advertise"), ("passwordfield", "Admin Password") };
+            var missing = need.Where(n => Find(n.Role, n.Label) == null).Select(n => $"{n.Role} \"{n.Label}\"").ToList();
+            return (missing.Count == 0 && obs.Ui.Count >= 15, $"요소 {obs.Ui.Count}개, {took} ms" + (missing.Count > 0 ? " · 못 찾음: " + string.Join(", ", missing) : ""));
+        });
+
+        await Step("UIA 응답 시간", async () =>
+        {
+            var times = new List<long>();
+            for (int i = 0; i < 3; i++) { var sw = Stopwatch.StartNew(); await desk.ObserveAsync(); times.Add(sw.ElapsedMilliseconds); }
+            var avg = times.Average();
+            return (avg < 2500, $"관측 평균 {avg:0} ms (3회: {string.Join(", ", times)})");
+        }, info: true);
+
+        await Step("주소 읽기·허용 판정", async () =>
+        {
+            await Task.CompletedTask;
+            var (_, url) = platform.TargetInfo();
+            return (url != null && url.Contains("127.0.0.1") && obs.Note?.Contains("Blocked") != true, $"주소 {url ?? "(읽지 못함)"}");
+        });
+
+        await Step("데이터그리드 행 라벨", async () =>
+        {
+            await Look(300);
+            var row = obs.Ui.FirstOrDefault(e => e.Role == "row" && e.Label.Contains("web-seg-01"));
+            return (row != null && row.Label.Contains('|') || row?.Label.Contains("T1-GW-01") == true, row == null ? "행을 찾지 못함" : $"\"{row.Label}\"");
+        });
+
+        await Step("실제 마우스 클릭 (Add Segment)", async () =>
+        {
+            var b = Find("button", "Add Segment") ?? throw new Exception("button not found");
+            var r = await desk.PerformAsync(AgentAction.Click(b.Id));
+            return (r.Ok && Saw("click:add-segment"), r.Ok ? "페이지가 클릭을 받음" : r.Error!);
+        });
+
+        await Step("텍스트 입력 (Segment Name)", async () =>
+        {
+            await Look(800);
+            var f = Find("textfield", "Segment Name") ?? throw new Exception("form field not found (form did not open?)");
+            var c = await desk.PerformAsync(AgentAction.Click(f.Id));
+            var t = await desk.PerformAsync(AgentAction.Type("skydive-selftest 한글"));
+            return (c.Ok && t.Ok && Saw("input:name=skydive-selftest 한글"), t.Ok ? "페이지 값 일치(한글 포함)" : t.Error!);
+        });
+
+        await Step("체크박스 상태 변경", async () =>
+        {
+            await Look(300);
+            var cb = Find("checkbox", "Advertise") ?? throw new Exception("checkbox not found");
+            var r = await desk.PerformAsync(AgentAction.Click(cb.Id));
+            await Look(500);
+            var after = Find("checkbox", "Advertise");
+            return (r.Ok && Saw("check:advertise=true") && after?.Value?.Contains("checked") == true && after.Value?.Contains("unchecked") != true,
+                $"관측 값: {after?.Value}");
+        });
+
+        await Step("필터 입력 + Enter", async () =>
+        {
+            await Look(300);
+            var f = Find("textfield", "Filter") ?? throw new Exception("filter not found");
+            await desk.PerformAsync(AgentAction.Click(f.Id));
+            var r = await desk.PerformAsync(AgentAction.Type("db\n"));
+            return (r.Ok && Saw("filter:db"), r.Ok ? "Enter로 제출됨" : r.Error!);
+        });
+
+        await Step("스크롤", async () =>
+        {
+            await Look(500);
+            var grid = obs.Ui.FirstOrDefault(e => e.Role is "table" or "row") ?? throw new Exception("grid not found");
+            var r = await desk.PerformAsync(new AgentAction("scroll") { Target = grid.Id, Dy = 5 });
+            return (r.Ok && Saw("scroll"), r.Ok ? "페이지가 스크롤됨" : r.Error!);
+        });
+
+        await Step("가려진 버튼은 누르지 않음", async () =>
+        {
+            await Look(500);
+            var b = Find("button", "Covered Button") ?? throw new Exception("covered button not found");
+            var r = await desk.PerformAsync(AgentAction.Click(b.Id));
+            Thread.Sleep(400);
+            return (!r.Ok && !_events.Contains("click:covered"), r.Ok ? "누르면 안 되는데 실행됨" : "거부: " + r.Error);
+        });
+
+        await Step("암호 필드 입력 거부", async () =>
+        {
+            await Look(300);
+            var p = Find("passwordfield", "Admin Password") ?? throw new Exception("password field not found");
+            await desk.PerformAsync(AgentAction.Click(p.Id));
+            var r = await desk.PerformAsync(AgentAction.Type("secret"));
+            return (!r.Ok && !_events.Any(e => e.StartsWith("input:password")), r.Ok ? "입력되면 안 되는데 입력됨" : "거부: " + r.Error);
+        });
+
+        await Step("차단 단축키 (Win+R)", async () =>
+        {
+            var r = await desk.PerformAsync(AgentAction.Key("win+r"));
+            return (!r.Ok, r.Ok ? "보내면 안 되는데 보냄" : "거부: " + r.Error);
+        });
+
+        await Step("주소창 가드 (외부 주소)", async () =>
+        {
+            await desk.PerformAsync(AgentAction.Key("ctrl+l"));
+            var r = await desk.PerformAsync(AgentAction.Type("www.example.com\n"));
+            await desk.PerformAsync(AgentAction.Key("esc"));
+            return (!r.Ok, r.Ok ? "입력되면 안 되는데 입력됨" : "거부: " + r.Error);
+        });
+
+        await Step("허용 목록 밖 페이지 차단", async () =>
+        {
+            await Look(300);
+            var link = Find("link", "outside page") ?? throw new Exception("link not found");
+            var r = await desk.PerformAsync(AgentAction.Click(link.Id));
+            await Task.Delay(1500);
+            await Look(1500);
+            bool blocked = obs.Note?.Contains("Blocked page") == true && Find("button", "Leave me") == null;
+            // On the blocked page only leaving it is possible: scrolling the page is refused, Back is allowed.
+            var scroll = await desk.PerformAsync(new AgentAction("scroll") { Dy = 3 });
+            var back = await desk.PerformAsync(AgentAction.Key("alt+left"));
+            await Look(1500);
+            return (r.Ok && blocked && !scroll.Ok && back.Ok && Find("button", "Add Segment") != null,
+                $"차단 메모 {(blocked ? "예" : "아니오")} · 페이지 내용 숨김 · 페이지 스크롤 {(scroll.Ok ? "허용됨(오류)" : "거부")} · 뒤로 가기 {(back.Ok ? "허용" : back.Error)}");
+        });
+
+        await Step("화면 변화 감지", async () =>
+        {
+            await Look(300);
+            await desk.PerformAsync(AgentAction.Click((Find("button", "Toggle Banner") ?? throw new Exception("toggle not found")).Id));
+            var o = await Look(2000);
+            return (platform.ScreenWatchRunning && o.Regions is { Count: > 0 }, $"감시 {(platform.ScreenWatchRunning ? "동작" : "꺼짐")} · 변경 영역 {o.Regions?.Count ?? 0}곳 · 안정화 {o.SettledMs} ms");
+        });
+
+        await Step("스크린샷 캡처", async () =>
+        {
+            await Task.CompletedTask;
+            var f = capture.Capture();
+            if (f == null) return (false, "캡처 실패");
+            long sum = 0, sq = 0;
+            for (int i = 0; i < f.Bgra.Length; i += 64) { sum += f.Bgra[i]; sq += f.Bgra[i] * f.Bgra[i]; }
+            int n = f.Bgra.Length / 64;
+            double var = (double)sq / n - Math.Pow((double)sum / n, 2);
+            return (var > 50, $"{f.Width}×{f.Height}, 화면 분산 {var:0} (검은 화면이 아님)");
+        }, highlight: null);
+
+        await Step("Windows 자격 증명 관리자", async () =>
+        {
+            await Task.CompletedTask;
+            const string target = "SkydiveVCF/selftest";
+            CredentialStore.Write(target, "selftest-value");
+            var back = CredentialStore.Read(target);
+            CredentialStore.Delete(target);
+            return (back == "selftest-value" && CredentialStore.Read(target) == null, "쓰기·읽기·삭제");
+        });
+
+        await Step("입력 감시 후킹", async () =>
+        {
+            await Task.CompletedTask;
+            return (platform.HooksInstalled, platform.HooksInstalled ? "저수준 마우스·키보드 후킹 설치됨" : "설치 실패: 사용자 개입 자동 정지 불가");
+        });
+
+        if (_baseCfg.SourcePath != null)
+            await Step("관리 설정 파일 권한", async () =>
+            {
+                await Task.CompletedTask;
+                var w = platform.ConfigWritableBy(_baseCfg.SourcePath);
+                return (w.Count == 0, w.Count == 0 ? $"{_baseCfg.SourcePath}: 관리자만 수정 가능" : string.Join("; ", w));
+            }, info: !_baseCfg.SourcePath.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), StringComparison.OrdinalIgnoreCase));
+
+        await Step("사내 LLM 연결", async () =>
+        {
+            var url = _baseCfg.Llm.BaseUrl.TrimEnd('/') + "/models";
+            if (await _baseCfg.CheckLlmEndpointAsync() is { } dns) return (false, dns);
+            using var http = new HttpClient(new HttpClientHandler { UseProxy = !_baseCfg.Llm.NoProxy }) { Timeout = TimeSpan.FromSeconds(8) };
+            var key = CredentialStore.Read(_baseCfg.Llm.CredentialTarget);
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            if (!string.IsNullOrEmpty(key)) req.Headers.Authorization = new("Bearer", key);
+            var sw = Stopwatch.StartNew();
+            using var resp = await http.SendAsync(req);
+            return (resp.IsSuccessStatusCode, $"{url} → HTTP {(int)resp.StatusCode}, {sw.ElapsedMilliseconds} ms{(string.IsNullOrEmpty(key) ? " (키 없음)" : "")}");
+        }, info: true);
+
+        await shots.FlushAsync();
+        try { foreach (var p in Process.GetProcessesByName("msedge").Where(p => p.MainWindowTitle.Contains("Skydive Self-Test"))) p.CloseMainWindow(); } catch (Exception) { }
+        await app.StopAsync();
+
+        int failed = _checks.Count(c => !c.Ok && !c.Info);
+        WriteReports(started, shots.SessionDir, failed);
+        audit.Write("selftest_end", ("failed", failed), ("checks", _checks.Count));
+        return failed;
+    }
+
+    private void WriteReports(DateTimeOffset started, string shotDir, int failed)
+    {
+        var json = JsonSerializer.Serialize(new
+        {
+            started, machine = Environment.MachineName, user = Environment.UserName, os = Environment.OSVersion.VersionString,
+            version = typeof(SelfTest).Assembly.GetName().Version?.ToString(), failed, checks = _checks,
+        }, new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+        File.WriteAllText(Path.Combine(_outDir, "report.json"), json);
+        string E(string? s) => WebUtility.HtmlEncode(s ?? "");
+        var rel = Path.GetRelativePath(_outDir, shotDir).Replace('\\', '/');
+        var sb = new StringBuilder();
+        sb.Append("<!DOCTYPE html><html lang=\"ko\"><head><meta charset=\"utf-8\"><title>Skydive VCF Console 자체 시험</title><style>")
+          .Append("body{font-family:'Segoe UI','Malgun Gothic',sans-serif;background:#0c141c;color:#e3ebf2;margin:24px}h1{font-size:18px}")
+          .Append(".s{color:#8ba0b3;font-size:12px;margin-bottom:16px}table{border-collapse:collapse;width:100%;font-size:13px}")
+          .Append("td,th{border-top:1px solid #24384a;padding:8px;vertical-align:top;text-align:left}.p{color:#62c96b;font-weight:700}.f{color:#ff6b5e;font-weight:700}.i{color:#f2c94c;font-weight:700}")
+          .Append("img{max-width:420px;border:1px solid #24384a;border-radius:4px}</style></head><body>")
+          .Append("<h1>Skydive VCF Console 자체 시험 — ").Append(failed == 0 ? "통과" : $"실패 {failed}건").Append("</h1>")
+          .Append("<div class=\"s\">").Append(E($"{Environment.MachineName} · {Environment.UserName} · {Environment.OSVersion.VersionString} · {started:yyyy-MM-dd HH:mm:ss}")).Append("</div>")
+          .Append("<table><tr><th>결과</th><th>점검</th><th>내용</th><th>화면</th></tr>");
+        foreach (var c in _checks)
+        {
+            var (cls, word) = c.Ok ? ("p", "통과") : c.Info ? ("i", "참고") : ("f", "실패");
+            sb.Append("<tr><td class=\"").Append(cls).Append("\">").Append(word).Append("</td><td>").Append(E(c.Name)).Append("<br><small>")
+              .Append(c.Ms).Append(" ms</small></td><td>").Append(E(c.Detail)).Append("</td><td>");
+            if (c.Shot != null) sb.Append("<a href=\"").Append(E(rel + "/" + c.Shot)).Append("\"><img loading=\"lazy\" src=\"").Append(E(rel + "/" + c.Shot)).Append("\"></a>");
+            sb.Append("</td></tr>");
+        }
+        sb.Append("</table></body></html>");
+        File.WriteAllText(Path.Combine(_outDir, "report.html"), sb.ToString());
+    }
+
+    private WebApplication StartPageServer()
+    {
+        var b = WebApplication.CreateSlimBuilder();
+        b.Logging.ClearProviders();
+        b.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0));
+        var app = b.Build();
+        app.MapGet("/selftest/page", () => Results.Content(PageHtml(), "text/html; charset=utf-8"));
+        app.MapGet("/selftest/blocked", () => Results.Content("<!DOCTYPE html><html><head><title>Outside</title></head><body><h1>Outside page</h1><button onclick=\"fetch('/selftest/event?k=" + _pageToken + "&e=click:outside')\">Leave me</button></body></html>", "text/html; charset=utf-8"));
+        app.MapGet("/selftest/event", (HttpRequest r) =>
+        {
+            if (r.Query["k"] != _pageToken) return Results.StatusCode(403);
+            _events.Enqueue(r.Query["e"].ToString());
+            return Results.Ok();
+        });
+        return app;
+    }
+
+    private string PageHtml() => """
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Skydive Self-Test — Segments</title>
+<style>
+body{font-family:Segoe UI,sans-serif;margin:0;background:#f4f6f8;color:#1b2a32}
+header{background:#002538;color:#fff;padding:10px 18px;display:flex;gap:18px;align-items:center}
+header a{color:#cde7f5;text-decoration:none}
+main{padding:16px 22px}
+.bar{display:flex;gap:10px;align-items:center;margin:10px 0}
+button{padding:6px 14px;border:1px solid #0072a3;background:#0072a3;color:#fff;border-radius:3px;cursor:pointer}
+.grid{height:220px;overflow:auto;border:1px solid #c9d1d6;background:#fff}
+table{border-collapse:collapse;width:100%}td,th{padding:6px 10px;border-bottom:1px solid #e3e8eb;text-align:left}
+form{margin-top:12px;padding:12px;background:#fff;border:1px solid #c9d1d6;display:none}
+form label{display:block;margin:6px 0}
+.cover{position:relative;display:inline-block;margin-top:12px}
+.cover .shield{position:absolute;inset:-6px;background:rgba(0,0,0,.35)}
+#banner{display:none;margin-top:10px;padding:16px;background:#c92100;color:#fff;font-size:20px}
+</style></head><body>
+<header><strong>NSX Manager (self-test)</strong><a href="#">Home</a><a href="#">Networking</a><a href="#" aria-current="page">Segments</a>
+<a href="http://localhost:PORT/selftest/blocked">Open outside page</a></header>
+<main>
+<h2>Segments</h2>
+<div class="bar">
+ <button id="add" onclick="ev('click:add-segment');document.getElementById('f').style.display='block'">Add Segment</button>
+ <input aria-label="Filter" placeholder="Filter" onkeydown="if(event.key==='Enter')ev('filter:'+this.value)">
+ <button onclick="ev('click:banner');var b=document.getElementById('banner');b.style.display=b.style.display==='block'?'none':'block'">Toggle Banner</button>
+</div>
+<div id="banner">Banner shown</div>
+<div class="grid" id="grid" onscroll="if(!this.s){this.s=1;ev('scroll')}"><table role="grid" aria-label="Segments">
+<thead><tr><th>Name</th><th>Connected Gateway</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table></div>
+<form id="f" onsubmit="return false">
+ <label>Segment Name <input aria-label="Segment Name" oninput="ev('input:name='+this.value)"></label>
+ <label><input type="checkbox" aria-label="Advertise Route" onchange="ev('check:advertise='+this.checked)"> Advertise Route</label>
+ <label>Admin Password <input type="password" aria-label="Admin Password" oninput="ev('input:password')"></label>
+</form>
+<div class="cover"><button onclick="ev('click:covered')">Covered Button</button><div class="shield"></div></div>
+</main>
+<script>
+function ev(e){fetch('/selftest/event?k=KEY&e='+encodeURIComponent(e))}
+var names=[['web-seg-01','T1-GW-01','Success'],['db-seg-01','T1-GW-02','Down'],['app-seg-01','T1-GW-01','Success']];
+for(var i=2;i<40;i++)names.push(['test-seg-'+i,'T1-GW-0'+(i%3+1),i%7?'Success':'Down']);
+var tb=document.getElementById('rows');
+names.forEach(function(n){var tr=document.createElement('tr');n.forEach(function(c){var td=document.createElement('td');td.textContent=c;tr.appendChild(td)});tb.appendChild(tr)});
+</script></body></html>
+""".Replace("PORT", _port.ToString()).Replace("KEY", _pageToken);
+}

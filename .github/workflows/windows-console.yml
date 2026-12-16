@@ -1,0 +1,58 @@
+# Skydive VCF Console: test on Linux (simulator) and build the Windows package (win-x64 zip artifact).
+name: windows-console
+on:
+  push:
+    paths: ["core/**", "windows/**", ".github/workflows/windows-console.yml"]
+  pull_request:
+    paths: ["core/**", "windows/**", ".github/workflows/windows-console.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Console tests (core + mock LLM + C# + HUD API)
+        run: bash windows/scripts/test.sh
+
+  package-windows:
+    runs-on: windows-latest
+    needs: test-linux
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Build, test and package
+        shell: pwsh
+        run: ./windows/scripts/build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SkydiveVCF-win-x64
+          path: windows/dist/*.zip
+          if-no-files-found: error
+      # Real-machine check: the published exe drives a real Edge window through UI Automation and SendInput.
+      - name: Self-test on the runner's desktop
+        shell: pwsh
+        run: |
+          $pkg = Get-ChildItem windows/dist -Directory | Select-Object -First 1
+          $out = Join-Path $env:RUNNER_TEMP "selftest"
+          $p = Start-Process -FilePath (Join-Path $pkg.FullName "SkydiveVcf.exe") `
+               -ArgumentList "--selftest", "--selftest-out", $out, "--config", (Join-Path $pkg.FullName "config\console.json") `
+               -Wait -PassThru
+          Get-Content (Join-Path $out "report.json") | Write-Host
+          if ($p.ExitCode -ne 0) { throw "self-test: $($p.ExitCode) check(s) failed" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: SkydiveVCF-selftest-report
+          path: ${{ runner.temp }}/selftest
+
