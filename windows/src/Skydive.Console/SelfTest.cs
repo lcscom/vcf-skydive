@@ -120,7 +120,8 @@ public sealed class SelfTest
             var sw = Stopwatch.StartNew();
             await Look();
             var took = sw.ElapsedMilliseconds;
-            var need = new (string Role, string Label)[] { ("button", "Add Segment"), ("textfield", "Filter"), ("link", "Segments"), ("checkbox", "Advertise"), ("passwordfield", "Admin Password") };
+            // The form (checkbox, password) only appears after "Add Segment"; it is checked in the steps that use it.
+            var need = new (string Role, string Label)[] { ("button", "Add Segment"), ("textfield", "Filter"), ("link", "Segments"), ("button", "Toggle Banner"), ("row", "web-seg-01") };
             var missing = need.Where(n => Find(n.Role, n.Label) == null).Select(n => $"{n.Role} \"{n.Label}\"").ToList();
             return (missing.Count == 0 && obs.Ui.Count >= 15, $"요소 {obs.Ui.Count}개, {took} ms" + (missing.Count > 0 ? " · 못 찾음: " + string.Join(", ", missing) : ""));
         });

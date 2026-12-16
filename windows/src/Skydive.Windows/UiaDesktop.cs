@@ -65,6 +65,9 @@ public sealed class UiaDesktop : IDesktop, IDisposable
     private readonly Dictionary<string, string> _idByRuntime = new();
     private int _nextId = 1;
     private Dictionary<string, Entry> _entries = new();
+    /// <summary>The last element the agent clicked was a password field. Chromium does not always report
+    /// IsPassword on the focused element, so typing is refused on this signal too.</summary>
+    private bool _passwordArmed;
 
     private IntPtr _observedHwnd;
     private uint _observedPid;
@@ -553,6 +556,7 @@ public sealed class UiaDesktop : IDesktop, IDisposable
     private ActionOutcome ClickEntry(string id, Entry x)
     {
         if (_pageBlocked && x.InWeb) return ActionOutcome.Failure(BlockedPageError);
+        _passwordArmed = x.Password;
         var el = x.El;
         var rect = UiaValues.Rect(UiaValues.Current(el, UiaIds.BoundingRectangle));
         if (UiaValues.Bool(UiaValues.Current(el, UiaIds.IsOffscreen)) || rect == null || rect[2] < 1 || rect[3] < 1)
@@ -648,8 +652,8 @@ public sealed class UiaDesktop : IDesktop, IDisposable
             catch (COMException) { return "no element has keyboard focus: click the text field first"; }
             var fpid = (uint)UiaValues.Int(UiaValues.Current(focused, UiaIds.ProcessId));
             if (fpid != _observedPid) return "keyboard focus is not in the target window: click the text field first";
-            if (UiaValues.Bool(UiaValues.Current(focused, UiaIds.IsPassword)))
-                return "this is a password field: the user types passwords themselves; ask them to sign in";
+            if (UiaValues.Bool(UiaValues.Current(focused, UiaIds.IsPassword)) || _passwordArmed || FocusOnPasswordEntry(focused))
+                return PasswordError;
             bool omnibox = _observedBrowser && UiaValues.Str(UiaValues.Current(focused, UiaIds.ClassName)) == "OmniboxViewViews";
             if (_pageBlocked && !omnibox) return BlockedPageError;
             if (omnibox)
@@ -667,11 +671,38 @@ public sealed class UiaDesktop : IDesktop, IDisposable
         return ActionOutcome.Success;
     }
 
+    private const string PasswordError = "this is a password field: the user types passwords themselves; ask them to sign in";
+
+    /// <summary>The focused element sits on an observed password field (same runtime id, or its centre lies
+    /// inside one): web engines may expose the focus as an inner node without IsPassword.</summary>
+    private bool FocusOnPasswordEntry(IUIAutomationElement focused)
+    {
+        var pw = _entries.Values.Where(e => e.Password).ToList();
+        if (pw.Count == 0) return false;
+        try
+        {
+            var uia = Uia();
+            foreach (var e in pw) if (uia.CompareElements(focused, e.El) != 0) return true;
+            var r = UiaValues.Rect(UiaValues.Current(focused, UiaIds.BoundingRectangle));
+            if (r == null || r[2] < 1 || r[3] < 1) return false;
+            double cx = r[0] + r[2] / 2, cy = r[1] + r[3] / 2;
+            foreach (var e in pw)
+            {
+                var f = UiaValues.Rect(UiaValues.Current(e.El, UiaIds.BoundingRectangle)) ?? e.Frame;
+                if (f != null && cx >= f[0] && cx <= f[0] + f[2] && cy >= f[1] && cy <= f[1] + f[3]) return true;
+            }
+        }
+        catch (COMException) { return true; } // cannot tell: fail closed while a password field is on screen
+        return false;
+    }
+
     private ActionOutcome Key(string keys)
     {
         var chord = KeyChord.Parse(keys);
         if (chord == null) return ActionOutcome.Failure($"cannot read key combo \"{keys}\"");
         if (chord.BlockedOnConsole() is { } why) return ActionOutcome.Failure(why);
+        if (_passwordArmed && chord.Normalised is "ctrl+v" or "shift+insert" or "ctrl+shift+v")
+            return ActionOutcome.Failure(PasswordError);
         if (_pageBlocked && !chord.IsBrowserNavigation() && !(chord.Normalised == "enter" && FocusIsOmnibox()))
             return ActionOutcome.Failure(BlockedPageError);
         var vks = chord.ToVirtualKeys();
