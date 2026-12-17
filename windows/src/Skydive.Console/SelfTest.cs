@@ -732,7 +732,9 @@ public sealed class SelfTest
             _vcExpired = true;
             var login = await Until(o => Is(o, "login", "required"), 60_000);
             if (login == null) { _vcExpired = false; host.SetReadOnly(false); return (false, "로그인 화면을 알아채지 못했습니다 · " + Trace()); }
-            var still = await host.ResumeAfterLoginAsync();     // refused: still on the login form
+            // Refused while still on the login form (asked again while the stopped goal is still winding down).
+            var still = await host.ResumeAfterLoginAsync();
+            for (int i = 0; i < 20 && still != null && still.Contains("멈추는 중"); i++) { await Task.Delay(250); still = await host.ResumeAfterLoginAsync(); }
             _vcExpired = false;                                // the operator signs in
             await Task.Delay(1500);
             string? resumed = null;
@@ -740,7 +742,7 @@ public sealed class SelfTest
             var fin = await Until(o => Is(o, "finished") && o["summary"]?.GetValue<string>()?.Contains("pre-patch") == true, 120_000);
             host.SetReadOnly(false);
             return (still?.Contains("로그인 화면") == true && resumed == null && fin?["ok"]?.GetValue<bool>() == true,
-                $"감지: {login["app"]} · 로그인 전 재개 거부: {(still != null ? "예" : "아니오")} · 재개 후: {fin?["summary"] ?? resumed ?? "결과 없음"}");
+                $"감지: {login["app"]} · 로그인 전 재개 거부: {(still != null ? "예 (" + still + ")" : "아니오")} · 재개 후: {fin?["summary"] ?? resumed ?? "결과 없음"}");
         }, false, null);
 
         await step("대형 화면 관측 (요소 수천 개)", async () =>
