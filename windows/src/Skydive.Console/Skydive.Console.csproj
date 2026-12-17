@@ -19,5 +19,6 @@
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="wwwroot\**\*" LogicalName="wwwroot/%(RecursiveDir)%(Filename)%(Extension)" />
+    <EmbeddedResource Include="claude\SKILL.md" LogicalName="claude/SKILL.md" />
   </ItemGroup>
 </Project>

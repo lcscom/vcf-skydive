@@ -22,6 +22,8 @@ using Skydive.Policy;
 //   SkydiveVcf.exe --verify-audit <f>  check an audit file's hash chain and exit (0 = intact)
 //   SkydiveVcf.exe --check-config      validate the config (and LLM DNS) and exit
 //   SkydiveVcf.exe --verify-evidence <zip>  check an evidence package offline and exit (0 = intact)
+//   SkydiveVcf.exe --mcp               MCP server on stdio for Claude Code (bridges to the running console)
+//   SkydiveVcf.exe --mcp-setup         register --mcp with Claude Code and install the skydive-vcf skill
 
 var argv = args.ToList();
 string? Arg(string name) { int i = argv.IndexOf(name); return i >= 0 && i + 1 < argv.Count ? argv[i + 1] : null; }
@@ -49,6 +51,9 @@ if (Arg("--verify-audit") is { } auditPath)
     Console.WriteLine(ok ? $"OK: {lines} lines, hash chain intact" : $"FAILED after {lines} lines: {problem}");
     return ok ? 0 : 1;
 }
+
+if (Flag("--mcp")) return await McpBridge.RunAsync(System.Console.OpenStandardInput(), System.Console.OpenStandardOutput(), AgentLink.DefaultPath());
+if (Flag("--mcp-setup")) return McpBridge.Setup(Path.Combine(baseDir, OperatingSystem.IsWindows() ? "SkydiveVcf.exe" : "SkydiveVcf"), Flag("--print-only"));
 
 if (Arg("--verify-evidence") is { } evidencePath)
 {
@@ -194,6 +199,10 @@ if (cfg.Recording.Enabled && audit != null && platform.CreateCapture(cfg) is { }
     catch (Exception ex) { host.Warnings.Add("스크린샷 폴더를 만들 수 없습니다: " + ex.Message); }
 }
 
+// Jobs from Claude Code (MCP bridge, skydive-tandem model). Off unless the managed config turns it on.
+JobManager? jobs = cfg.Integrations.ClaudeCode.Enabled ? new JobManager(host, cfg, audit) : null;
+var agentToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+
 // ---------------------------------------------------------------- HUD web server (loopback only)
 var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
 int port = int.TryParse(Arg("--port"), out var p) ? p : cfg.Ui.Port;
@@ -229,7 +238,16 @@ void ConfigureApp(WebApplication app)
             ctx.Response.StatusCode = 421;
             return;
         }
-        if (req.Path.StartsWithSegments("/api"))
+        if (req.Path.StartsWithSegments("/agent-api"))
+        {
+            // Other agents on this PC (the MCP bridge): their own bearer token, never a browser (no Origin at all).
+            var auth = req.Headers.Authorization.FirstOrDefault() ?? "";
+            var given = auth.StartsWith("Bearer ", StringComparison.Ordinal) ? auth[7..] : "";
+            if (jobs == null) { ctx.Response.StatusCode = 404; return; }
+            if (req.Headers.Origin.Count > 0) { ctx.Response.StatusCode = 403; return; }
+            if (!CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(given), Encoding.ASCII.GetBytes(agentToken))) { ctx.Response.StatusCode = 401; return; }
+        }
+        else if (req.Path.StartsWithSegments("/api"))
         {
             var t = req.Headers["X-Skydive-Token"].FirstOrDefault() ?? req.Query["t"].FirstOrDefault();
             if (t == null || !CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(t), Encoding.ASCII.GetBytes(token)))
@@ -281,9 +299,11 @@ void ConfigureApp(WebApplication app)
         changeWindowOpen = host.ChangeWindowOpen,
         changeWindow = host.ChangeWindowText,
         ticket = host.Ticket,
+        execMode = host.ExecMode,
         ticketRequired = cfg.Operations.ChangeTicket.Required,
         ticketLabel = cfg.Operations.ChangeTicket.Label,
         requirePlan = cfg.Operations.RequirePlan,
+        claudeCode = jobs == null ? null : new { enabled = true, allowChanges = cfg.Integrations.ClaudeCode.AllowChanges, screenshots = cfg.Integrations.ClaudeCode.Screenshots, lastCall = jobs.LastClientCall?.ToString("HH:mm:ss"), current = jobs.Current?.Id },
         pendingPlan = host.PendingPlan is { } pp ? new { pp.Id, pp.Goal, text = host.Redact(pp.Text), pp.Steps, pp.Sha256 } : null,
         requireReason = cfg.Operations.RequireApprovalReason,
         approverAuth = host.ApproverVerifiedByWindows ? "windows" : "id",
@@ -393,6 +413,77 @@ void ConfigureApp(WebApplication app)
         var file = Path.Combine(rec.SessionDir, "report.md");
         try { platform.OpenFile(file); } catch (Exception ex) { return Results.BadRequest(new { error = ex.Message }); }
         return Results.Json(new { file });
+    });
+    // ---------------------------------------------------------------- agent API (Claude Code via --mcp)
+    JsonObject AgentStatus()
+    {
+        var cc = cfg.Integrations.ClaudeCode;
+        var (app2, url2) = platform.TargetInfo();
+        return new JsonObject
+        {
+            ["ready"] = host.AgentState is "idle" or "paused" or "acting",
+            ["agent_state"] = host.AgentState, ["model"] = host.Model, ["console_busy"] = !host.IsIdle,
+            ["current_job"] = jobs?.Current?.Id, ["target_app"] = app2, ["target_url"] = url2,
+            ["read_only_mode"] = host.ReadOnly, ["change_window_open"] = host.ChangeWindowOpen, ["change_window"] = host.ChangeWindowText,
+            ["ticket"] = host.Ticket, ["ticket_required"] = cfg.Operations.ChangeTicket.Required, ["plan_required"] = cfg.Operations.RequirePlan,
+            ["allow_changes"] = cc.AllowChanges, ["allow_plans"] = cc.AllowPlans, ["screenshots"] = cc.Screenshots,
+            ["allowed_hosts"] = new JsonArray(cfg.BrowserAllowlist().Patterns.Select(x => (JsonNode)JsonValue.Create(x)!).ToArray()),
+            ["consoles"] = new JsonArray(cfg.Endpoints.Select(e => (JsonNode)new JsonObject { ["name"] = e.Name, ["kind"] = e.Kind, ["url"] = e.Url }).ToArray()),
+            ["kinds"] = "inspect = read-only (default); plan = read-only plan, a person approves it in the HUD; change = only if allow_changes",
+        };
+    }
+    JsonObject JobResult(JobManager.Job j)
+    {
+        var o = jobs!.Describe(j);
+        if (j.Screenshot && j.Finished && host.ShotPath(j.Shot) is { } f && File.Exists(f))
+            o["screenshot_jpeg_base64"] = Convert.ToBase64String(File.ReadAllBytes(f));
+        return o;
+    }
+    app.MapGet("/agent-api/status", () => { jobs!.Touch(); return Results.Json(AgentStatus()); });
+    app.MapGet("/agent-api/observe", async () =>
+    {
+        jobs!.Touch();
+        if (!host.IsIdle || host.AgentState == "acting")
+            return Results.BadRequest(new { error = "콘솔이 작업 중이라 화면을 따로 읽지 않습니다. skydive_result로 작업을 기다리세요." });
+        var o = await host.ObserveNowAsync();
+        var els = new JsonArray(o.Ui.Take(250).Select(e => (JsonNode)new JsonObject
+        {
+            ["role"] = e.Role, ["label"] = host.Redact(e.Label), ["value"] = e.Value is { } v ? host.Redact(v) : null,
+        }).ToArray());
+        var (app2, url2) = platform.TargetInfo();
+        return Results.Json(new JsonObject { ["app"] = app2 ?? o.App, ["url"] = url2, ["note"] = o.Note, ["elements"] = els, ["count"] = o.Ui.Count });
+    });
+    app.MapPost("/agent-api/jobs", async (HttpRequest r) =>
+    {
+        var b = await Body(r);
+        var (job, err) = jobs!.Create(b["task"]?.GetValue<string>() ?? "", b["kind"]?.GetValue<string>() ?? "inspect",
+            b["expected_text"]?.GetValue<string>(), b["timeout_seconds"]?.GetValue<int>() ?? 0, b["screenshot"]?.GetValue<bool>() ?? false,
+            b["client"]?.GetValue<string>());
+        if (job == null) return Results.BadRequest(new { error = err });
+        await jobs.WaitAsync(job.Id, Math.Clamp(b["wait_seconds"]?.GetValue<int>() ?? 25, 0, 55));
+        return Results.Json(JobResult(job));
+    });
+    app.MapGet("/agent-api/jobs", () => Results.Json(new JsonArray(jobs!.Recent.Select(j => (JsonNode)jobs.Describe(j)).ToArray())));
+    app.MapGet("/agent-api/jobs/{id}", async (string id, HttpRequest r) =>
+    {
+        var j = await jobs!.WaitAsync(id, int.TryParse(r.Query["wait"], out var w) ? Math.Clamp(w, 0, 55) : 0);
+        return j == null ? Results.NotFound(new { error = "없는 작업입니다" }) : Results.Json(JobResult(j));
+    });
+    app.MapPost("/agent-api/jobs/{id}/cancel", (string id) =>
+    {
+        var err = jobs!.Cancel(id);
+        return err == null ? Results.Json(jobs.Describe(jobs.Get(id)!)) : Results.BadRequest(new { error = err });
+    });
+    app.MapGet("/agent-api/report", async () =>
+    {
+        var md = await host.ReportMarkdownAsync();
+        return md == null ? Results.NotFound(new { error = "감사 로그가 꺼져 있습니다" }) : Results.Text(host.Redact(md), "text/markdown; charset=utf-8");
+    });
+
+    app.MapPost("/api/execmode", async (HttpRequest r) =>
+    {
+        var err = host.SetExecMode((await Body(r))["mode"]?.GetValue<string>() ?? "");
+        return err == null ? Results.Ok() : Results.BadRequest(new { error = err });
     });
     app.MapPost("/api/ticket", async (HttpRequest r) =>
     {
@@ -523,6 +614,14 @@ else
 
 await host.StartAgentAsync();
 
+// Tell local agents (SkydiveVcf.exe --mcp) where this console listens; the file is in this user's profile only.
+string? linkFile = null;
+if (jobs != null)
+{
+    try { linkFile = AgentLink.Write(AgentLink.DefaultPath(), $"{origin}/agent-api", agentToken); Log("agent link → " + linkFile); }
+    catch (Exception ex) { host.Warnings.Add("Claude Code 연결 파일을 쓰지 못했습니다: " + ex.Message); }
+}
+
 var exit = new TaskCompletionSource();
 // Ctrl+C, SIGTERM and Windows shutdown arrive through the host's lifetime.
 app.Lifetime.ApplicationStopping.Register(() => exit.TrySetResult());
@@ -538,6 +637,8 @@ _ = Task.Run(async () =>
     }
 });
 await exit.Task;
+if (linkFile != null) AgentLink.Remove(linkFile, agentToken);
+jobs?.Dispose();
 await host.DisposeAsync();
 await app.StopAsync();
 platform.Dispose();

@@ -129,4 +129,25 @@ public static class AgentCursorArt
         }
         return inside ? -best : best;
     }
+
+    /// <summary>A rounded ring around a target (guide and rehearsal modes): violet, soft edge, transparent inside;
+    /// BGRA premultiplied, <paramref name="w"/> × <paramref name="h"/> pixels including the ring.</summary>
+    public static byte[] Ring(int w, int h, int thickness = 4, int radius = 8)
+    {
+        w = Math.Max(w, 2 * thickness + 2); h = Math.Max(h, 2 * thickness + 2);
+        var px = new byte[w * h * 4];
+        double rOut = Math.Min(radius + thickness, Math.Min(w, h) / 2.0);
+        for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+        {
+            // Signed distance to the outer rounded rectangle; the ring is the band [-thickness, 0].
+            double cx = Math.Clamp(x + 0.5, rOut, w - rOut), cy = Math.Clamp(y + 0.5, rOut, h - rOut);
+            double d = Math.Sqrt(Math.Pow(x + 0.5 - cx, 2) + Math.Pow(y + 0.5 - cy, 2)) - rOut;
+            if (d > 0.5 || d < -thickness - 0.5) continue;
+            double a = Math.Clamp(0.5 - d, 0, 1) * Math.Clamp(d + thickness + 0.5, 0, 1);
+            int i = (y * w + x) * 4;
+            px[i] = (byte)Math.Round(0xED * a); px[i + 1] = (byte)Math.Round(0x3A * a); px[i + 2] = (byte)Math.Round(0x7C * a); px[i + 3] = (byte)Math.Round(255 * a);
+        }
+        return px;
+    }
 }

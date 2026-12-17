@@ -64,6 +64,25 @@ Windows 호스트(UI Automation·SendInput)와 금융권 내부망에 맞춘 정
     파일 해시, 감사 행 해시, 빠진 기록(seq 공백), 스크린샷 해시를 오프라인으로 검증합니다. manifest의 마지막 해시는 PC의 감사 로그 체인에서 찾을 수 있습니다.
   - 다듬기: 고해상도(150 % 등) 화면에서 에이전트 커서 크기 보정, 구형 Windows에서 화면 감시가 에이전트 커서를 화면 변화로 보지 않음,
     설정 파일 권한 점검이 상속된 일반 권한(GENERIC_WRITE 등)을 실제 파일 권한으로 해석하고 "수정·쓰기"처럼 읽기 쉽게 표시.
+- **Claude Code 연동 (v0.9, [skydive-tandem](https://github.com/junhyeongkim2/skydive-tandem) 방식)**: Claude Code가 두뇌, 콘솔이 손입니다.
+  `SkydiveVcf.exe --mcp-setup`이 Claude Code에 MCP 서버 `skydive-vcf`(`SkydiveVcf.exe --mcp`, stdio)를 등록하고
+  VCF/ANS 운영 스킬(`~/.claude/skills/skydive-vcf/SKILL.md`)을 설치합니다. 도구: `skydive_status`, `skydive_observe`(화면을 텍스트로),
+  `skydive_run`(작은 단계 하나, `expected_text`로 화면 검증), `skydive_result`, `skydive_cancel`, `skydive_jobs`, `skydive_report`.
+  작업은 번호가 붙은 job으로 큐에 들어가 운영자가 콘솔을 쓰지 않을 때 하나씩 실행되고, 상태(`queued → running → awaiting_approval/plan_ready →
+  completed/failed/rejected/cancelled/timeout`)와 다음 행동 힌트를 돌려줍니다. **승인 도구는 일부러 없습니다**: 변경 승인·2차 승인·계획 승인은
+  HUD에서 사람만 합니다. 기본값은 망분리에 맞췄습니다: 조회(`inspect`)는 강제 읽기 전용, 변경은 계획(`plan`)으로만
+  (`integrations.claudeCode.allowChanges=false`), 스크린샷은 보내지 않음(`screenshots=false`), 비밀 값이 든 작업은 거부.
+  HUD에는 🤖 표시가 붙고 감사 로그에 `source: claude-code`가 남습니다. 콘솔은 실행할 때마다 새 토큰으로 `%LOCALAPPDATA%\SkydiveVCF\agent-link.json`을 쓰고
+  종료 시 지웁니다(브라우저 요청은 거부). Claude Code 자체의 모델 연결(사내 승인 게이트웨이 등)은 별도로 정해야 합니다.
+- **실행 방식: 실행 / 🧪 리허설 / 🧭 안내 (v0.9, Freefall·localdive·Altitude 참고)**: 리허설은 에이전트가 단계를 모두 정하되 입력은 보내지 않고
+  대상만 링으로 표시하며, 승인이 필요한 지점을 기록합니다(런북 사전 점검). 안내는 눌러야 할 곳을 가리키고 메뉴 경로를 설명만 합니다(교육·질문).
+- **빠른 명령 (v0.9, Freefall·Opensky 참고)**: "뒤로", "새로고침", "아래로 스크롤", "맨 위로", "다음 탭", "조금 더" 같은 말은 LLM 없이 즉시 실행합니다
+  (정책·감사·스크린샷은 같음).
+- **승인 카드 확대 화면 (v0.9, Opendive 참고)**: 누를 대상 주변을 잘라 승인 카드 안에 바로 보여 줍니다.
+- **음성 인식도 내부망만 (v0.9, Freefall 참고)**: `network.requirePrivateLlm`이 STT 주소에도 적용됩니다.
+- **실기 종단 시나리오 (v0.9)**: `--selftest`가 NSX 세그먼트 화면을 본뜬 시험 콘솔(인라인 추가, 커스텀 드롭다운, 기본 select, 확인 모달,
+  비동기 상태, ⋮ 메뉴, 삭제 확인)에서 실제 코어와 시나리오형 시험 LLM으로 CR 없이 거부 → 계획 승인 → 생성 → 계획 없는 직접 변경 거부 →
+  2차 승인 삭제 → 읽기 전용 조회 → 결과서·증적 검증까지 실제 Edge를 조작해 확인합니다(페이지가 직접 보고한 결과로 판정).
 - **음성(선택)**: 사내 Whisper 호환 엔드포인트(`/audio/transcriptions`)를 지정하면 🎤 버튼이 생깁니다.
   녹음을 시작하는 순간 에이전트가 화면을 미리 읽어 둡니다(warm-up).
 
@@ -128,7 +147,7 @@ Windows 단축키 허용목록·민감 앱 목록, `alt+left`/`f5` 화면 전환
 ```powershell
 cd open-skydive\windows
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
-# → windows\dist\SkydiveVCF-0.8.0-win-x64.zip (+ SHA256)
+# → windows\dist\SkydiveVCF-0.9.0-win-x64.zip (+ SHA256)
 ```
 
 - 테스트(코어 + C# 단위 + 실제 코어·mock LLM 통합)를 먼저 돌리고, 콘솔을 self-contained 단일 파일로 게시합니다.
@@ -156,7 +175,7 @@ zip과 SHA256 값을 반출·반입 절차에 따라 내부망으로 옮깁니�
 ## 설치 (내부망 PC, 관리자 PowerShell)
 
 ```powershell
-Expand-Archive SkydiveVCF-0.8.0-win-x64.zip C:\Temp\SkydiveVCF
+Expand-Archive SkydiveVCF-0.9.0-win-x64.zip C:\Temp\SkydiveVCF
 cd C:\Temp\SkydiveVCF
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 notepad $env:ProgramData\SkydiveVCF\console.json      # llm.baseUrl, allowedHosts, endpoints 수정
@@ -201,6 +220,7 @@ notepad $env:ProgramData\SkydiveVCF\console.json      # llm.baseUrl, allowedHost
 | `ui.confirmEveryAction` | `false` | 감독 모드 |
 | `operations.requirePlan` | `false` | 승인된 변경 계획 실행 중에만 변경 허용 |
 | `operations.changeTicket.required` / `pattern` / `label` | `false` / `^[A-Za-z]{2,8}-?\d{3,12}$` / `변경요청 번호` | 변경요청 번호 필수 여부·형식·표시 이름 |
+| `integrations.claudeCode.enabled` / `allowChanges` / `allowPlans` / `screenshots` / `maxJobSec` | `false` / `false` / `true` / `false` / `900` | Claude Code(MCP) 연동과 허용 범위 |
 | `ui.systemCursor` | `false` | `false`: 에이전트 커서(사용자 마우스 유지), `true`: 시스템 커서를 직접 이동 |
 | `ui.maxElements` | `250` | 관측당 요소 수 상한(페이지 내용 우선) |
 | `stt.baseUrl` | `""` | 음성 인식 엔드포인트. 비우면 음성 끔 |
@@ -218,7 +238,7 @@ PAIS 예시: PAIS에 띄운 모델의 OpenAI 호환 URL을 `llm.baseUrl`에, 모
    감사용 사본은 `%ProgramData%\SkydiveVCF\audit\shots\<날짜>\<세션>\timeline.html`에 남습니다.
 5. 멈추려면 아무 곳이나 클릭하거나 키를 누르거나 **정지**(`Esc`). 마우스를 움직이기만 해서는 멈추지 않습니다. 이어서 말하면 같은 맥락에서 계속합니다. **새 대화**는 맥락을 지웁니다.
 
-명령행: `SkydiveVcf.exe --check-config`, `--verify-audit <파일>`, `--verify-evidence <zip>`, `--config <경로>`, `--no-hud`, `--sim`.
+명령행: `SkydiveVcf.exe --check-config`, `--verify-audit <파일>`, `--verify-evidence <zip>`, `--mcp`, `--mcp-setup [--print-only]`, `--config <경로>`, `--no-hud`, `--sim`.
 
 ## 개발과 테스트 (Windows 없이)
 

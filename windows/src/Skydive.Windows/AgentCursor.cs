@@ -19,8 +19,10 @@ public sealed class AgentCursor : IDisposable
 {
     private int Sz = AgentCursorArt.Size;
     private double _scale = 1.0;
-    private const uint MsgShow = WM_APP + 1, MsgQuit = WM_APP + 2;
-    private static readonly UIntPtr GlideTimer = new(1), IdleTimer = new(2), PressTimer = new(3);
+    private const uint MsgShow = WM_APP + 1, MsgQuit = WM_APP + 2, MsgHint = WM_APP + 3, MsgHideHint = WM_APP + 4;
+    private static readonly UIntPtr GlideTimer = new(1), IdleTimer = new(2), PressTimer = new(3), HintTimer = new(4);
+    private IntPtr _ringHwnd;
+    private double[]? _hintRect;
 
     private Thread? _thread;
     private readonly ManualResetEventSlim _ready = new();
@@ -52,7 +54,21 @@ public sealed class AgentCursor : IDisposable
     {
         if (_hwnd == IntPtr.Zero) return;
         lock (_lock) _pending = e;
+        PostMessage(_hwnd, MsgHideHint, IntPtr.Zero, IntPtr.Zero); // a real click never lands under a ring
         PostMessage(_hwnd, MsgShow, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    /// <summary>Guide and rehearsal: glide to the target and draw a ring around it for a few seconds (nothing is clicked).</summary>
+    public void Hint(double[] rect)
+    {
+        if (_hwnd == IntPtr.Zero || rect is not { Length: 4 }) return;
+        lock (_lock)
+        {
+            _hintRect = rect;
+            _pending = new PointerEvent(PointerKind.Scroll, (int)Math.Round(rect[0] + rect[2] / 2), (int)Math.Round(rect[1] + rect[3] / 2));
+        }
+        PostMessage(_hwnd, MsgShow, IntPtr.Zero, IntPtr.Zero);
+        PostMessage(_hwnd, MsgHint, IntPtr.Zero, IntPtr.Zero);
     }
 
     /// <summary>The overlay's screen rectangle while visible, for captures that cannot exclude it.</summary>
@@ -85,6 +101,9 @@ public sealed class AgentCursor : IDisposable
                 cls, "Skydive agent cursor", WS_POPUP, 0, 0, Sz, Sz, IntPtr.Zero, IntPtr.Zero, inst, IntPtr.Zero);
             if (_hwnd == IntPtr.Zero) return;
             ExcludedFromCapture = SetWindowDisplayAffinity(_hwnd, WDA_EXCLUDEFROMCAPTURE);
+            _ringHwnd = CreateWindowEx(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                cls, "Skydive agent hint", WS_POPUP, 0, 0, 1, 1, IntPtr.Zero, IntPtr.Zero, inst, IntPtr.Zero);
+            if (_ringHwnd != IntPtr.Zero) SetWindowDisplayAffinity(_ringHwnd, WDA_EXCLUDEFROMCAPTURE);
             var screen = GetDC(IntPtr.Zero);
             _memDc = CreateCompatibleDC(screen);
             ReleaseDC(IntPtr.Zero, screen);
@@ -103,18 +122,21 @@ public sealed class AgentCursor : IDisposable
         if (_bmpNormal != IntPtr.Zero) DeleteObject(_bmpNormal);
         if (_bmpPressed != IntPtr.Zero) DeleteObject(_bmpPressed);
         if (_memDc != IntPtr.Zero) DeleteDC(_memDc);
+        if (_ringHwnd != IntPtr.Zero) DestroyWindow(_ringHwnd);
         if (_hwnd != IntPtr.Zero) DestroyWindow(_hwnd);
     }
 
-    private IntPtr MakeBitmap(byte[] bgra, out IntPtr bits)
+    private IntPtr MakeBitmap(byte[] bgra, out IntPtr bits) => MakeBitmap(bgra, Sz, Sz, out bits);
+
+    private IntPtr MakeBitmap(byte[] bgra, int width, int height, out IntPtr bits)
     {
         var bmi = new BITMAPINFO
         {
             bmiHeader = new BITMAPINFOHEADER
             {
                 biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
-                biWidth = Sz,
-                biHeight = -Sz, // top-down
+                biWidth = width,
+                biHeight = -height, // top-down
                 biPlanes = 1,
                 biBitCount = 32,
             },
@@ -183,11 +205,42 @@ public sealed class AgentCursor : IDisposable
                 ShowWindow(hWnd, SW_HIDE);
                 _visible = false;
                 return IntPtr.Zero;
+            case MsgHint:
+                DrawRing();
+                SetTimer(hWnd, HintTimer, 5000, IntPtr.Zero);
+                return IntPtr.Zero;
+            case MsgHideHint:
+            case WM_TIMER when wParam == (IntPtr)(long)HintTimer.ToUInt64():
+                KillTimer(hWnd, HintTimer);
+                if (_ringHwnd != IntPtr.Zero) ShowWindow(_ringHwnd, SW_HIDE);
+                return IntPtr.Zero;
             case MsgQuit:
                 PostQuitMessage(0);
                 return IntPtr.Zero;
         }
         return DefWindowProc(hWnd, msg, wParam, lParam);
+    }
+
+    private void DrawRing()
+    {
+        double[]? r;
+        lock (_lock) r = _hintRect;
+        if (r == null || _ringHwnd == IntPtr.Zero) return;
+        int pad = (int)Math.Round(6 * _scale), th = (int)Math.Round(4 * _scale);
+        int w = (int)Math.Round(r[2]) + 2 * pad, h = (int)Math.Round(r[3]) + 2 * pad;
+        if (w > 4000 || h > 3000) return;
+        var bmp = MakeBitmap(AgentCursorArt.Ring(w, h, th, (int)Math.Round(8 * _scale)), w, h, out _);
+        if (bmp == IntPtr.Zero) return;
+        var old = SelectObject(_memDc, bmp);
+        var dst = new POINT((int)Math.Round(r[0]) - pad, (int)Math.Round(r[1]) - pad);
+        var size = new SIZE(w, h);
+        var src = new POINT(0, 0);
+        var blend = new BLENDFUNCTION { BlendOp = 0, SourceConstantAlpha = 255, AlphaFormat = 1 };
+        UpdateLayeredWindow(_ringHwnd, IntPtr.Zero, ref dst, ref size, _memDc, ref src, 0, ref blend, ULW_ALPHA);
+        SelectObject(_memDc, old);
+        DeleteObject(bmp);
+        ShowWindow(_ringHwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(_ringHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
     public void Dispose()

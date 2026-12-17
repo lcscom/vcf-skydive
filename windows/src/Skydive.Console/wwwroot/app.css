@@ -316,3 +316,21 @@ a.btn { text-decoration: none; color: inherit; }
 .plan.writing .plan-text { color: var(--muted); font-style: italic; }
 .plan .btn.approve { background: var(--accent-2); border-color: var(--accent-2); color: #fff; }
 .result.plan-done { border-left: 3px solid var(--accent); }
+
+/* ---------- jobs from Claude Code ---------- */
+.said .bubble.agent { background: #2b2350; border: 1px solid rgba(167,139,250,.45); }
+.src-tag { display: block; font-size: 10.5px; color: #c4b5fd; margin-bottom: 2px; letter-spacing: .2px; }
+
+/* ---------- 실행 / 리허설 / 안내 ---------- */
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; flex: none; }
+.seg button { border: 0; background: var(--panel-2); color: var(--muted); font-size: 11.5px; padding: 4px 7px; cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button[aria-checked="true"] { background: var(--accent-2); color: #fff; }
+.seg button[data-mode="rehearse"][aria-checked="true"] { background: #7c3aed; }
+.seg button[data-mode="guide"][aria-checked="true"] { background: #0e7490; }
+.said .bubble .mode-tag { display: block; font-size: 10.5px; color: #e9d5ff; margin-bottom: 2px; }
+.quick { font-size: 12px; color: var(--muted); margin: 4px 0 4px 26px; }
+.quick b { color: var(--ok); font-weight: 600; }
+.quick.bad b { color: var(--danger); }
+.confirm-zoom { margin: 6px 12px 0; border-radius: 8px; overflow: hidden; border: 1px solid rgba(255,107,94,.35); background: #000; cursor: zoom-in; }
+.confirm-zoom img { display: block; width: 100%; max-height: 180px; object-fit: contain; }

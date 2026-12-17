@@ -38,9 +38,11 @@ c = json.loads(s)
 c["llm"]["baseUrl"] = f"http://127.0.0.1:{port}/v1"
 c["profile"] = {"promptFile": f"{win}/profiles/vcf-ans.prompt.md", "riskyWordsFile": f"{win}/profiles/vcf-ans.risky.txt"}
 c["audit"]["dir"] = out + ".audit"
+c.setdefault("integrations", {})["claudeCode"] = {"enabled": True}
 json.dump(c, open(out, "w"), ensure_ascii=False)
 EOF
 export SKYDIVE_LLM_API_KEY="$MOCK_LLM_API_KEY"
+export XDG_DATA_HOME="$CFG.xdg"   # where the console writes its agent link for --mcp
 dotnet "$WIN/src/Skydive.Console/bin/Debug/net8.0/SkydiveVcf.dll" --sim --no-hud --port 0 --config "$CFG" > "$CFG.out" 2>&1 &
 CONSOLE=$!
 for _ in $(seq 50); do grep -q "HUD:" "$CFG.out" && break; sleep 0.1; done
@@ -60,6 +62,26 @@ echo "$HTML" | grep -q "작업 타임라인" && echo "  ok    timeline page: $(e
 FIRST="$(echo "$HTML" | grep -o 'name=0001_[^&"]*' | head -1 | cut -d= -f2)"
 [[ -n "$FIRST" && "$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/shot?name=$FIRST&t=$T")" == "200" ]] && echo "  ok    screenshot served: $FIRST"
 [[ "$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/shot?name=..%2F..%2Fconsole.json&t=$T")" == "404" ]] && echo "  ok    no path traversal through /api/shot"
+# Claude Code over MCP (stdio): the bridge finds the running console through its link file.
+MCP_OUT="$(printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"skydive_run","arguments":{"task":"뒤로 가서 mac 폴더 열어줘","expected_text":"Package.swift","wait_seconds":45}}}' \
+  '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"skydive_run","arguments":{"task":"메모 저장","kind":"change"}}}' \
+  | timeout 90 dotnet "$WIN/src/Skydive.Console/bin/Debug/net8.0/SkydiveVcf.dll" --mcp)"
+echo "$MCP_OUT" | python3 -c '
+import json, sys
+r = {m["id"]: m for m in (json.loads(l) for l in sys.stdin if l.strip())}
+assert r[1]["result"]["serverInfo"]["name"] == "skydive-vcf"
+names = [t["name"] for t in r[2]["result"]["tools"]]
+assert "skydive_run" in names and not any("approve" in n for n in names), names
+job = json.loads(r[3]["result"]["content"][0]["text"])
+assert job["state"] == "completed" and job["verified"] is True, job
+assert r[4]["result"]["isError"] and "allowChanges" in r[4]["result"]["content"][0]["text"]
+print("  ok    MCP: %d tools, job %s completed and verified on screen (%s), direct change refused" % (len(names), job["job_id"], job["evidence"]))
+'
+
 # Change control over the HUD API: ticket -> read-only plan -> approval -> run -> evidence package.
 post() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "X-Skydive-Token: $T" -H 'Content-Type: application/json' --data-binary "$2" "$URL$1"; }
 curl -sN "$URL/api/events?t=$T" > "$CFG.sse2" &

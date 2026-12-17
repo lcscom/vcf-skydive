@@ -102,6 +102,11 @@
         <option value="">런북 선택…</option>
       </select>
       <button class="link-btn" id="btn-history" title="명령 기록·즐겨찾기 (↑ 키로도 불러옴)">기록</button>
+      <div class="seg" id="execmode" role="radiogroup" aria-label="실행 방식">
+        <button role="radio" data-mode="run" title="실제로 조작합니다">실행</button>
+        <button role="radio" data-mode="rehearse" title="리허설(Dry-run): 단계를 정하고 대상만 표시, 입력은 보내지 않음">리허설</button>
+        <button role="radio" data-mode="guide" title="안내(Show me): 눌러야 할 곳을 가리키고 설명만 함">안내</button>
+      </div>
       <label class="switch" title="조회만 하고 어떤 것도 변경하지 않음"><input type="checkbox" id="readonly"><span></span>읽기 전용</label>
       <button class="link-btn" id="btn-reset" title="대화 맥락을 지우고 새로 시작">새 대화</button>
     </div>

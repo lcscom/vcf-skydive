@@ -116,7 +116,11 @@
         const row = el("div", "said");
         row.appendChild(el("span", "ts", ev.ts));
         if (ev.shot) row.appendChild(cam(ev.shot));
-        row.appendChild(el("div", "bubble" + (ev.readOnly ? " ro" : ""), (ev.readOnly ? "🔒 " : "") + ev.text));
+        const bubble = el("div", "bubble" + (ev.readOnly ? " ro" : "") + (ev.source ? " agent" : ""), (ev.readOnly ? "🔒 " : "") + ev.text);
+        if (ev.execMode === "rehearse" || ev.execMode === "guide") bubble.prepend(el("span", "mode-tag", ev.execMode === "guide" ? "🧭 안내 — 클릭하지 않음" : "🧪 리허설 — 입력 보내지 않음"));
+        if (ev.quick) bubble.prepend(el("span", "mode-tag", "⚡ 빠른 명령 (LLM 없이)"));
+        if (ev.source === "claude-code") { const tag = el("span", "src-tag", "🤖 Claude Code"); tag.title = "Claude Code가 MCP로 맡긴 작업 (규칙·승인은 그대로)"; bubble.prepend(tag); }
+        row.appendChild(bubble);
         add(row);
         lastSeenKey = "";
         break;
@@ -196,6 +200,19 @@
       case "plan":
         onPlan(ev);
         break;
+      case "quick": {
+        const q = el("div", "quick" + (ev.ok ? "" : " bad"));
+        q.appendChild(el("b", null, ev.ok ? "✓ " : "✕ "));
+        q.appendChild(document.createTextNode(`${ev.name} · ${ev.tookMs}ms${ev.ok ? "" : " — " + (ev.error || "")}`));
+        if (ev.shot) q.appendChild(cam(ev.shot));
+        add(q);
+        break;
+      }
+      case "job": {
+        const words = { queued: "대기", running: "실행", awaiting_approval: "승인 대기", plan_ready: "계획 승인 대기", completed: "완료", failed: "실패", rejected: "거부됨", cancelled: "취소", timeout: "시간 초과" };
+        if (words[ev.state] && ev.state !== "running") add(el("div", "sys", `🤖 Claude Code 작업 ${ev.id} · ${words[ev.state]}${ev.state === "queued" ? " — " + ev.task : ""}`));
+        break;
+      }
       case "queue":
         renderQueue(ev.items || [], ev.paused);
         break;
@@ -238,6 +255,20 @@
       if (!shots.includes(ev.shot)) shots.push(ev.shot);
       dd.appendChild(link);
       body.appendChild(dd);
+    }
+    const oldZoom = box.querySelector(".confirm-zoom");
+    if (oldZoom) oldZoom.remove();
+    if (ev.zoom) {
+      // A close-up of the target, inline (the full screenshot is one click away).
+      const z = el("div", "confirm-zoom");
+      const img = document.createElement("img");
+      img.alt = "누를 대상 확대";
+      let tries = 0;
+      img.onerror = () => { if (tries++ < 8) setTimeout(() => { img.src = shotUrl(ev.zoom) + "&r=" + tries; }, 250); };
+      img.src = shotUrl(ev.zoom);
+      z.appendChild(img);
+      z.onclick = () => openShot(ev.shot || ev.zoom);
+      body.after(z);
     }
     $("confirm-err").textContent = "";
     $("confirm-reason").value = "";
@@ -412,6 +443,7 @@
   function applyMode(m) {
     mode = Object.assign(mode, m);
     renderCr();
+    document.querySelectorAll("#execmode button").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.mode === (mode.execMode || "run"))));
     $("readonly").checked = !!m.readOnly;
     let badge = $("ro-badge");
     if (!badge) { badge = el("span", "pill ro", ""); badge.id = "ro-badge"; stateEl.before(badge); }
@@ -562,6 +594,11 @@
     );
     if (status.recording) sl.appendChild(el("span", "good", "📷 녹화"));
     if (status.syslog) sl.appendChild(el("span", status.syslog.error ? "bad" : "good", status.syslog.error ? "SIEM ✕" : "SIEM ✓"));
+    if (status.claudeCode) {
+      const cc = el("span", "good", "🤖 Claude Code" + (status.claudeCode.allowChanges ? "" : " (조회·계획)"));
+      cc.title = `MCP 연동 켜짐 · 마지막 요청 ${status.claudeCode.lastCall || "없음"}${status.claudeCode.current ? " · 작업 " + status.claudeCode.current : ""} · 스크린샷 ${status.claudeCode.screenshots ? "보냄" : "안 보냄"}`;
+      sl.appendChild(cc);
+    }
     applyMode(status);
     if (status.pendingPlan && (!pendingPlan || pendingPlan.id !== status.pendingPlan.id))
       onPlan(Object.assign({ state: "ready", needReason: status.requireReason, ticketRequired: status.ticketRequired, ticketLabel: status.ticketLabel }, status.pendingPlan));
@@ -606,6 +643,12 @@
   $("btn-run").onclick = run;
   $("btn-queue").onclick = enqueue;
   $("btn-plan").onclick = requestPlan;
+  document.querySelectorAll("#execmode button").forEach((b) => {
+    b.onclick = async () => {
+      try { await api("/api/execmode", { mode: b.dataset.mode }); mode.execMode = b.dataset.mode; applyMode({}); add(el("div", "sys", { run: "실행 방식: 실행", rehearse: "실행 방식: 🧪 리허설 — 단계를 정하고 대상만 표시합니다 (입력 보내지 않음)", guide: "실행 방식: 🧭 안내 — 눌러야 할 곳을 가리키고 설명합니다" }[b.dataset.mode])); }
+      catch (e) { add(el("div", "log error", e.message)); }
+    };
+  });
   $("btn-plan-approve").onclick = () => planDecision("approve");
   $("btn-plan-reject").onclick = () => planDecision("reject");
   $("btn-plan-revise").onclick = () => planDecision("revise");

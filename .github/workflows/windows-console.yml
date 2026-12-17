@@ -47,7 +47,16 @@ jobs:
           $out = Join-Path $env:RUNNER_TEMP "selftest"
           $p = Start-Process -FilePath (Join-Path $pkg.FullName "SkydiveVcf.exe") `
                -ArgumentList "--selftest", "--selftest-out", $out, "--config", (Join-Path $pkg.FullName "config\console.json") `
-               -Wait -PassThru
+               -PassThru
+          # A hung run must not hold the runner: 20 minutes, then the progress so far is printed.
+          if (-not $p.WaitForExit(20 * 60 * 1000)) { Stop-Process -Id $p.Id -Force; Write-Host "self-test timed out" }
+          foreach ($f in "progress.log", "scripted-llm-trace.txt") {
+            $path = Join-Path $out $f
+            if (Test-Path $path) { Write-Host "---- $f"; Get-Content $path | Write-Host }
+          }
+          $log = Join-Path $env:LOCALAPPDATA "SkydiveVCF\logs\console.log"
+          if (Test-Path $log) { Write-Host "---- console.log (tail)"; Get-Content $log -Tail 60 | Write-Host }
+          if (-not (Test-Path (Join-Path $out "report.json"))) { throw "self-test did not finish" }
           Get-Content (Join-Path $out "report.json") | Write-Host
           if ($p.ExitCode -ne 0) { throw "self-test: $($p.ExitCode) check(s) failed" }
       - uses: actions/upload-artifact@v4

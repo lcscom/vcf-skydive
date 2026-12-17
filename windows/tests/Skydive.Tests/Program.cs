@@ -815,6 +815,174 @@ public static class Tests
         Cleanup(dir);
     }
 
+    sealed class FakeConsoleApi : Skydive.Console.McpBridge.IConsoleApi
+    {
+        public List<(string Method, string Path, string? Body)> Calls { get; } = new();
+        public Func<string, (int, string)> Reply { get; set; } = _ => (200, "{\"ok\":true}");
+        public Task<(int Status, string Body)> SendAsync(HttpMethod method, string path, JsonObject? body, CancellationToken ct)
+        {
+            Calls.Add((method.Method, path, body?.ToJsonString()));
+            return Task.FromResult(Reply(path));
+        }
+    }
+
+    public static async Task T_Mcp_Bridge_Speaks_Json_Rpc()
+    {
+        var api = new FakeConsoleApi();
+        JsonObject Req(int id, string method, JsonNode? p = null) => new() { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = p };
+        var init = await Skydive.Console.McpBridge.HandleAsync(Req(1, "initialize", new JsonObject { ["protocolVersion"] = "2025-03-26", ["capabilities"] = new JsonObject() }), api);
+        A.Eq("2025-03-26", init!["result"]!["protocolVersion"]!.GetValue<string>(), "echo a supported version");
+        A.Eq("skydive-vcf", init["result"]!["serverInfo"]!["name"]!.GetValue<string>());
+        A.Eq(null, await Skydive.Console.McpBridge.HandleAsync(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = "notifications/initialized" }, api), "no reply to notifications");
+        var list = await Skydive.Console.McpBridge.HandleAsync(Req(2, "tools/list"), api);
+        var names = list!["result"]!["tools"]!.AsArray().Select(t => t!["name"]!.GetValue<string>()).ToList();
+        A.Eq("skydive_status,skydive_observe,skydive_run,skydive_result,skydive_cancel,skydive_jobs,skydive_report", string.Join(",", names));
+        A.False(names.Any(n => n.Contains("approve")), "no tool approves anything");
+        A.Eq(-32601, (await Skydive.Console.McpBridge.HandleAsync(Req(3, "resources/list"), api))!["error"]!["code"]!.GetValue<int>());
+
+        api.Reply = path => path == "/jobs" ? (200, "{\"job_id\":\"j1\",\"state\":\"completed\",\"verified\":true,\"screenshot_jpeg_base64\":\"AAAA\"}") : (200, "{}");
+        var run = await Skydive.Console.McpBridge.HandleAsync(Req(4, "tools/call", new JsonObject { ["name"] = "skydive_run", ["arguments"] = new JsonObject { ["task"] = "NSX 세그먼트 목록 확인", ["expected_text"] = "web-seg-01", ["wait_seconds"] = 99 } }), api);
+        var content = run!["result"]!["content"]!.AsArray();
+        A.Contains(content[0]!["text"]!.GetValue<string>(), "\"verified\": true");
+        A.Eq("image", content[1]!["type"]!.GetValue<string>(), "screenshot as an image block");
+        var sent = JsonNode.Parse(api.Calls.Last().Body!)!;
+        A.Eq("inspect", sent["kind"]!.GetValue<string>(), "inspect by default");
+        A.Eq(55, sent["wait_seconds"]!.GetValue<int>(), "wait capped");
+        A.True((await Skydive.Console.McpBridge.HandleAsync(Req(5, "tools/call", new JsonObject { ["name"] = "skydive_run", ["arguments"] = new JsonObject() }), api))!["result"]!["isError"]!.GetValue<bool>(), "task required");
+        api.Reply = _ => (503, "{\"error\":\"콘솔이 실행 중이 아닙니다\"}");
+        var down = await Skydive.Console.McpBridge.HandleAsync(Req(6, "tools/call", new JsonObject { ["name"] = "skydive_status" }), api);
+        A.True(down!["result"]!["isError"]!.GetValue<bool>());
+        A.Contains(down["result"]!["content"]![0]!["text"]!.GetValue<string>(), "실행 중이 아닙니다");
+        A.Eq("/jobs/j%201?wait=30", (await Task.Run(async () => { await Skydive.Console.McpBridge.HandleAsync(Req(7, "tools/call", new JsonObject { ["name"] = "skydive_result", ["arguments"] = new JsonObject { ["job_id"] = "j 1" } }), api); return api.Calls.Last().Path; })));
+
+        // Over real stdio streams: one request per line, one response per line.
+        api.Reply = _ => (200, "{\"ready\":true}");
+        var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(Req(1, "initialize").ToJsonString() + "\n" + new JsonObject { ["jsonrpc"] = "2.0", ["method"] = "notifications/initialized" }.ToJsonString() + "\n" + Req(2, "tools/call", new JsonObject { ["name"] = "skydive_status" }).ToJsonString() + "\n"));
+        var output = new MemoryStream();
+        A.Eq(0, await Skydive.Console.McpBridge.RunAsync(input, output, api));
+        var lines = System.Text.Encoding.UTF8.GetString(output.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        A.Eq(2, lines.Length, "initialize + tools/call answered, notification not");
+        A.True(lines.All(l => JsonNode.Parse(l)!["jsonrpc"]!.GetValue<string>() == "2.0"));
+        A.Contains(Skydive.Console.McpBridge.SkillText(), "name: skydive-vcf");
+
+        // The link file names a live process only.
+        var link = Path.Combine(Path.GetTempPath(), "skydive-link-" + Guid.NewGuid().ToString("N")[..6] + ".json");
+        Skydive.Console.AgentLink.Write(link, "http://127.0.0.1:1/agent-api", "tok");
+        A.Eq(("http://127.0.0.1:1/agent-api", "tok"), Skydive.Console.AgentLink.Read(link)!.Value);
+        Skydive.Console.AgentLink.Remove(link, "other");
+        A.True(File.Exists(link), "another console's file is left alone");
+        Skydive.Console.AgentLink.Remove(link, "tok");
+        A.False(File.Exists(link));
+    }
+
+    public static async Task T_Jobs_From_Claude_Code_Follow_The_Console_Rules()
+    {
+        var (host, desk, audit, dir, ev) = await StartHost(c =>
+        {
+            c.Integrations.ClaudeCode.Enabled = true;
+            c.Operations.ChangeTicket.Required = true;
+            c.Operations.RequirePlan = true;
+        });
+        await using var _ = host;
+        var cfg = host.Config;
+        using var jobs = new Skydive.Console.JobManager(host, cfg, audit);
+        A.Contains(jobs.Create("메모 저장해줘", "change", null, 0, false).Error!, "allowChanges");
+        A.Contains(jobs.Create("vCenter 로그인 password=Secret123", "inspect", null, 0, false).Error!, "비밀");
+        // Read-only inspection: navigation clicks are fine, the screen is checked for the expected text.
+        var (j1, e1) = jobs.Create("README 열고 뒤로 가서 mac 폴더 열어줘", "inspect", "Package.swift", 60, true);
+        A.Eq(null, e1);
+        var r1 = await jobs.WaitAsync(j1!.Id, 30);
+        A.Eq("completed", r1!.State, jobs.Describe(r1).ToJsonString());
+        A.Eq(true, r1.Verified, r1.Evidence ?? "");
+        A.False(j1.Screenshot, "screenshots stay off unless the console allows them");
+        A.Contains(ReadAudit(audit), "\"source\":\"claude-code\"");
+        // An inspection that tries to change something is refused by the console, not by trust.
+        var (j2, _) = jobs.Create("메모에 '정리' 라고 쓰고 저장해줘", "inspect", null, 60, false);
+        var r2 = await jobs.WaitAsync(j2!.Id, 30);
+        A.True(r2!.Finished, r2.State);
+        A.True(desk.NoteStatus != SimulatedDesktop.Status.Saved, "inspect job saved nothing");
+        // A plan waits for a person; the agent has no way to approve it.
+        var (j3, _) = jobs.Create("NSX에 web-seg-02 세그먼트 만들어줘", "plan", null, 120, false);
+        var w = await jobs.WaitAsync(j3!.Id, 2);
+        for (int i = 0; i < 40 && w!.State != "plan_ready"; i++) { await Task.Delay(250); w = jobs.Get(j3.Id); }
+        A.Eq("plan_ready", w!.State, jobs.Describe(w).ToJsonString());
+        A.Contains(jobs.Describe(w)["next"]!.GetValue<string>(), "HUD");
+        A.True(w.PlanText!.Contains("1."), "plan text returned to Claude Code");
+        host.SetTicket("CHG0012345");
+        A.Eq(null, host.ApprovePlan(w.PlanId!, "운영자 승인"));     // the person, in the HUD
+        var c = await Next(ev, "confirm");
+        A.Eq(null, host.Answer(c["id"]!.GetValue<string>(), true, "운영자", "kim.second"));
+        var done = await jobs.WaitAsync(j3.Id, 30);
+        A.Eq("completed", done!.State, jobs.Describe(done).ToJsonString());
+        var log = ReadAudit(audit);
+        A.Contains(log, $"\"jobId\":\"{j3.Id}\"");
+        A.Contains(log, "\"state\":\"plan_ready\"".Replace("plan_ready", "completed"));
+        // Cancel a queued job.
+        var (j4, _) = jobs.Create("README 열어줘", "inspect", null, 60, false);
+        A.Eq(null, jobs.Cancel(j4!.Id));
+        A.Eq("cancelled", jobs.Get(j4.Id)!.State);
+        await host.DisposeAsync();
+        audit.Dispose();
+        Cleanup(dir);
+    }
+
+    public static void T_Quick_Commands_And_Close_Ups()
+    {
+        A.Eq("alt+left", QuickCommands.Parse("뒤로")!.Action.Keys);
+        A.Eq("alt+left", QuickCommands.Parse("뒤로 가기 해줘")!.Action.Keys);
+        A.Eq("f5", QuickCommands.Parse("새로고침해요.")!.Action.Keys);
+        A.Eq(5, QuickCommands.Parse("아래로 스크롤해줘")!.Action.Dy);
+        A.Eq(-5, QuickCommands.Parse("Scroll up")!.Action.Dy);
+        A.Eq("ctrl+tab", QuickCommands.Parse("다음 탭")!.Action.Keys);
+        var down = QuickCommands.Parse("내려")!;
+        A.Eq(down, QuickCommands.Parse("조금 더", down), "again repeats the last one");
+        A.Eq(null, QuickCommands.Parse("더"), "nothing to repeat");
+        A.Eq(null, QuickCommands.Parse("README 열어줘"));
+        A.Eq(null, QuickCommands.Parse("NSX에서 아래로 스크롤해서 Down 세그먼트 찾아줘"), "a task, not a quick command");
+
+        var f = new CapturedFrame(Enumerable.Range(0, 10 * 8 * 4).Select(i => (byte)i).ToArray(), 10, 8, 40, 100, 200);
+        var c = Imaging.Crop(f, 2, 3, 4, 2);
+        A.Eq((4, 2, 102.0, 203.0), (c.Width, c.Height, c.OriginX, c.OriginY));
+        A.Eq(f.Bgra[3 * 40 + 2 * 4], c.Bgra[0], "first pixel");
+        var edge = Imaging.Crop(f, -50, -50, 500, 500);
+        A.Eq((10, 8), (edge.Width, edge.Height), "clipped to the frame");
+        A.Eq("90,180,40,60", string.Join(",", Imaging.Around(new[] { 100.0, 200.0, 20.0, 20.0 }, 10, 20)));
+
+        var ring = AgentCursorArt.Ring(60, 40, 4, 8);
+        A.Eq(60 * 40 * 4, ring.Length);
+        A.True(ring[(20 * 60 + 1) * 4 + 3] > 200, "left edge drawn");
+        A.Eq(0, ring[(20 * 60 + 30) * 4 + 3], "inside transparent");
+
+        var stt = ConsoleConfig.Parse("{\"stt\":{\"baseUrl\":\"https://8.8.8.8/v1\"}}").Validate(RepoRoot()).Errors;
+        A.True(stt.Any(e => e.Contains("stt.baseUrl") && e.Contains("public")), string.Join("; ", stt));
+        A.False(ConsoleConfig.Parse("{\"stt\":{\"baseUrl\":\"https://10.0.0.5/v1\"}}").Validate(RepoRoot()).Errors.Any(e => e.Contains("stt")));
+    }
+
+    public static async Task T_Host_Quick_Commands_And_Rehearsal()
+    {
+        var (host, desk, audit, dir, ev) = await StartHost(c => c.Operations.RequireApprovalReason = false);
+        await using var _ = host;
+        A.Eq(null, host.Say("아래로 스크롤해줘"));
+        var q = await Next(ev, "quick");
+        A.Eq("아래로 스크롤", q["name"]!.GetValue<string>());
+        A.True(host.IsIdle, "no agent goal for a quick command");
+        A.Contains(ReadAudit(audit), "\"quick\":\"아래로 스크롤\"");
+
+        A.Contains(host.SetExecMode("yolo")!, "run, rehearse, guide");
+        A.Eq(null, host.SetExecMode("rehearse"));
+        host.Say("메모에 '정리' 라고 쓰고 저장해줘");
+        await Next(ev, "finished", 30000);
+        A.True(desk.NoteStatus != SimulatedDesktop.Status.Saved, "rehearsal sends no input");
+        var log = ReadAudit(audit);
+        A.Contains(log, "\"type\":\"rehearsed_action\"");
+        A.Contains(log, "\"type\":\"would_confirm\"");
+        A.Contains(log, "\"execMode\":\"rehearse\"");
+        A.Eq(null, host.SetExecMode("run"));
+        await host.DisposeAsync();
+        audit.Dispose();
+        Cleanup(dir);
+    }
+
     public static async Task T_Host_Change_Window_Closed_Denies()
     {
         var (host, desk, audit, dir, ev) = await StartHost(c => c.Operations.ChangeWindows = new() { "Sun 02:00-03:00" });

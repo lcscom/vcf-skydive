@@ -120,6 +120,15 @@
       "label": "변경요청 번호"
     }
   },
+  "integrations": {
+    "claudeCode": {
+      "enabled": false,
+      "allowChanges": false,
+      "allowPlans": true,
+      "screenshots": false,
+      "maxJobSec": 900
+    }
+  },
   "recording": {
     "enabled": true,
     "scope": "window",

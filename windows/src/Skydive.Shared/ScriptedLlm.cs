@@ -173,7 +173,14 @@ public sealed class ScriptedLlm
 
     private static JsonObject Done(string summary, bool ok = true) => new() { ["action"] = "done", ["summary"] = ok ? summary : "실패: " + summary };
     private static string Line(JsonNode n) => n.ToJsonString(new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }) + "\n";
-    private void Log(string s) => Trace.Add($"#{Calls} {s}");
+    /// <summary>Also append every decision to this file as it happens (a run cut short still leaves its trail).</summary>
+    public string? TraceFile { get; set; }
+    private void Log(string s)
+    {
+        var line = $"{DateTime.Now:HH:mm:ss.fff} #{Calls} {s}";
+        Trace.Add(line);
+        if (TraceFile != null) try { File.AppendAllText(TraceFile, line + "\n"); } catch (IOException) { }
+    }
     private static string Short(string s, int n = 80) { s = s.Replace('\n', ' '); return s.Length <= n ? s : s[..n] + "…"; }
     private static int Count(string s, string needle) { int n = 0, i = 0; while ((i = s.IndexOf(needle, i, StringComparison.Ordinal)) >= 0) { n++; i += needle.Length; } return n; }
 

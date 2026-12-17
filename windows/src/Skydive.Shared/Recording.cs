@@ -27,7 +27,7 @@ public sealed class ShotRecorder : IAsyncDisposable
 {
     public sealed record Options(int MaxWidth = 1600, int Quality = 60);
 
-    private sealed record Job(int Seq, string Kind, string Label, DateTimeOffset At, CapturedFrame Frame, double[]? Highlight, string File, IReadOnlyList<double[]>? Masks);
+    private sealed record Job(int Seq, string Kind, string Label, DateTimeOffset At, CapturedFrame Frame, double[]? Highlight, string File, IReadOnlyList<double[]>? Masks, double[]? Crop = null);
 
     private readonly IScreenCapture _capture;
     private readonly AuditLog? _audit;
@@ -60,7 +60,8 @@ public sealed class ShotRecorder : IAsyncDisposable
     /// <summary>Grabs the screen now and queues the picture; returns its file name (the timeline key), or null
     /// when nothing could be captured. <paramref name="highlight"/> is a screen rectangle [x,y,w,h] to outline.</summary>
     /// <summary><paramref name="masks"/>: screen rectangles blacked out before saving (password fields).</summary>
-    public string? Shot(string kind, string label = "", double[]? highlight = null, IReadOnlyList<double[]>? masks = null)
+    /// <param name="crop">Screen rectangle to keep (a close-up of the target for an approval card); null = whole picture.</param>
+    public string? Shot(string kind, string label = "", double[]? highlight = null, IReadOnlyList<double[]>? masks = null, double[]? crop = null)
     {
         CapturedFrame? frame;
         try { frame = _capture.Capture(); } catch (Exception) { frame = null; }
@@ -69,7 +70,7 @@ public sealed class ShotRecorder : IAsyncDisposable
         var seq = Interlocked.Increment(ref _seq);
         var safeKind = new string(kind.Where(c => char.IsAsciiLetterOrDigit(c) || c == '-').ToArray());
         var file = $"{seq:0000}_{at:HHmmss-fff}_{safeKind}.jpg";
-        if (!_queue.Writer.TryWrite(new Job(seq, kind, label, at, frame, highlight, file, masks)))
+        if (!_queue.Writer.TryWrite(new Job(seq, kind, label, at, frame, highlight, file, masks, crop)))
         {
             Interlocked.Increment(ref _dropped);
             return null;
@@ -87,7 +88,8 @@ public sealed class ShotRecorder : IAsyncDisposable
                 foreach (var m in job.Masks ?? Array.Empty<double[]>())
                     if (m is { Length: 4 }) Imaging.Fill(f, m[0] - f.OriginX - 2, m[1] - f.OriginY - 2, m[2] + 4, m[3] + 4, 0, 0, 0);
                 if (job.Highlight is { Length: 4 } h) Imaging.StrokeRect(f, h[0] - f.OriginX, h[1] - f.OriginY, h[2], h[3], 3);
-                var small = Imaging.FitWidth(f, _opt.MaxWidth);
+                if (job.Crop is { Length: 4 } c) f = Imaging.Crop(f, c[0] - f.OriginX, c[1] - f.OriginY, c[2], c[3]);
+                var small = Imaging.FitWidth(f, job.Crop != null ? Math.Min(_opt.MaxWidth, 720) : _opt.MaxWidth);
                 var jpg = JpegEncoder.EncodeBgra(small.Bgra, small.Width, small.Height, small.Stride, _opt.Quality);
                 var path = Path.Combine(SessionDir, job.File);
                 await File.WriteAllBytesAsync(path, jpg).ConfigureAwait(false);
@@ -149,6 +151,20 @@ public static class Imaging
     }
 
     /// <summary>Box-filter downscale to at most <paramref name="maxWidth"/> wide (aspect kept); the frame itself if it fits.</summary>
+    /// <summary>The part of a frame inside a rectangle (frame coordinates), clipped to the frame.</summary>
+    public static CapturedFrame Crop(CapturedFrame f, double x, double y, double w, double h)
+    {
+        int x0 = Math.Clamp((int)Math.Floor(x), 0, Math.Max(0, f.Width - 1)), y0 = Math.Clamp((int)Math.Floor(y), 0, Math.Max(0, f.Height - 1));
+        int x1 = Math.Clamp((int)Math.Ceiling(x + w), x0 + 1, f.Width), y1 = Math.Clamp((int)Math.Ceiling(y + h), y0 + 1, f.Height);
+        int cw = x1 - x0, ch = y1 - y0;
+        var dst = new byte[cw * ch * 4];
+        for (int r = 0; r < ch; r++) Buffer.BlockCopy(f.Bgra, (y0 + r) * f.Stride + x0 * 4, dst, r * cw * 4, cw * 4);
+        return new CapturedFrame(dst, cw, ch, cw * 4, f.OriginX + x0, f.OriginY + y0);
+    }
+
+    /// <summary>A rectangle grown by a margin on every side (a close-up with some context around the target).</summary>
+    public static double[] Around(double[] r, double mx, double my) => new[] { r[0] - mx, r[1] - my, r[2] + 2 * mx, r[3] + 2 * my };
+
     public static CapturedFrame FitWidth(CapturedFrame f, int maxWidth)
     {
         if (maxWidth <= 0 || f.Width <= maxWidth) return f;

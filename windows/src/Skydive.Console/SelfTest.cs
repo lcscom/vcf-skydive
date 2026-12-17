@@ -36,6 +36,12 @@ public sealed class SelfTest
     private readonly string _pageToken = Guid.NewGuid().ToString("N")[..12];
     private int _port;
 
+    /// <summary>One line per step as it happens (CI prints it even when the run is cut short).</summary>
+    private void Progress(string line)
+    {
+        try { File.AppendAllText(Path.Combine(_outDir, "progress.log"), $"{DateTime.Now:HH:mm:ss} {line}\n"); } catch (IOException) { }
+    }
+
     public SelfTest(ConsoleConfig cfg, string outDir, Action<string> log)
     {
         _baseCfg = cfg;
@@ -96,11 +102,19 @@ public sealed class SelfTest
         {
             var sw = Stopwatch.StartNew();
             (bool ok, string detail) r;
-            try { r = await body(); }
+            Progress($"START {name}");
+            // No step may hang the run: a stuck step fails after its limit and the next one starts.
+            var limit = TimeSpan.FromSeconds(name.StartsWith("시나리오", StringComparison.Ordinal) ? 200 : 90);
+            try
+            {
+                var work = Task.Run(body);
+                r = await Task.WhenAny(work, Task.Delay(limit)) == work ? await work : (false, $"{(int)limit.TotalSeconds}초 안에 끝나지 않았습니다");
+            }
             catch (Exception ex) { r = (false, ex.GetType().Name + ": " + ex.Message); }
             var shot = shots.Shot("check", name, highlight);
             _checks.Add(new Check(name, r.ok, r.detail, shot, sw.ElapsedMilliseconds, info));
             _log($"[selftest] {(r.ok ? "PASS" : info ? "INFO" : "FAIL")} {name}: {r.detail}");
+            Progress($"{(r.ok ? "PASS" : info ? "INFO" : "FAIL")} {name} ({sw.ElapsedMilliseconds} ms): {r.detail}");
             audit.Write("selftest_check", ("name", name), ("ok", r.ok), ("detail", r.detail), ("shot", shot));
         }
 
@@ -409,6 +423,7 @@ public sealed class SelfTest
         AuditLog audit, ShotRecorder shots, Func<string, Func<Task<(bool Ok, string Detail)>>, bool, double[]?, Task> step, Func<string, int, bool> saw)
     {
         var llm = NsxScenarios();
+        llm.TraceFile = Path.Combine(_outDir, "scripted-llm-trace.txt");
         await using var srv = await ScriptedLlmServer.StartAsync(llm);
         var scfg = ConsoleConfig.Parse(JsonSerializer.Serialize(cfg, ConsoleConfig.JsonOptions));
         scfg.Llm.BaseUrl = srv.BaseUrl;
@@ -425,7 +440,6 @@ public sealed class SelfTest
         {
             host.Recorder = null; // the self-test keeps using its recorder
             await host.DisposeAsync();
-            try { File.WriteAllLines(Path.Combine(_outDir, "scripted-llm-trace.txt"), llm.Trace); } catch (IOException) { }
         }
     }
 

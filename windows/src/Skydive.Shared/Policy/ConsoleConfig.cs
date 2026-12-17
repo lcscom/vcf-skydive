@@ -23,6 +23,7 @@ public sealed class ConsoleConfig
     public AuditSection Audit { get; set; } = new();
     public RecordingSection Recording { get; set; } = new();
     public OperationsSection Operations { get; set; } = new();
+    public IntegrationsSection Integrations { get; set; } = new();
     public UiSection Ui { get; set; } = new();
     public List<ConsoleEndpoint> Endpoints { get; set; } = new();
     public List<Runbook> Runbooks { get; set; } = new();
@@ -120,6 +121,28 @@ public sealed class ConsoleConfig
     }
 
     /// <summary>Operating rules on top of the confirm gate.</summary>
+    /// <summary>Other agents that may hand work to this console (Claude Code over MCP, as in skydive-tandem).</summary>
+    public sealed class IntegrationsSection
+    {
+        public ClaudeCodeSection ClaudeCode { get; set; } = new();
+    }
+
+    public sealed class ClaudeCodeSection
+    {
+        /// <summary>Accept jobs from Claude Code (SkydiveVcf.exe --mcp, registered with --mcp-setup). Off by default.</summary>
+        public bool Enabled { get; set; }
+        /// <summary>Jobs may change things (the console's gates and approvals still apply). false = every job is read-only
+        /// and changes go through plans that a person approves in the HUD.</summary>
+        public bool AllowChanges { get; set; }
+        /// <summary>Jobs may ask for a change plan (written read-only; a person approves it in the HUD).</summary>
+        public bool AllowPlans { get; set; } = true;
+        /// <summary>Return screenshots to Claude Code. Off: screen images would leave the internal network with the
+        /// prompt to Claude's model; results stay text (masked like the audit log).</summary>
+        public bool Screenshots { get; set; }
+        /// <summary>Longest a job may run, approvals included (seconds).</summary>
+        public int MaxJobSec { get; set; } = 900;
+    }
+
     public sealed class OperationsSection
     {
         /// <summary>Start in read-only mode (inspection only; the HUD can switch it).</summary>
@@ -266,6 +289,15 @@ public sealed class ConsoleConfig
                 errors.Add($"llm.baseUrl points at a public address {llm.Host} (network.requirePrivateLlm)");
         }
         if (Llm.Api is not ("openai" or "anthropic")) errors.Add($"llm.api must be openai or anthropic, got {Llm.Api}");
+        // Speech is as sensitive as the screen: the same internal-only rule applies (freefall's "voice stays on this Mac").
+        if (!string.IsNullOrWhiteSpace(Stt.BaseUrl))
+        {
+            if (!Uri.TryCreate(Stt.BaseUrl, UriKind.Absolute, out var sttUri) || sttUri.Scheme is not ("http" or "https"))
+                errors.Add($"stt.baseUrl is not an http(s) URL: {Stt.BaseUrl}");
+            else if (Network.RequirePrivateLlm && IPAddress.TryParse(sttUri.Host.Trim('[', ']'), out var sip) && !PrivateAddress.IsPrivate(sip)
+                     && !new HostAllowlist(Network.LlmHosts).IsAllowed(sttUri.Host))
+                errors.Add($"stt.baseUrl points at a public address {sttUri.Host} (network.requirePrivateLlm: voice stays inside)");
+        }
         if (Llm.ReasoningEffort is not ("" or "none" or "low" or "high" or "xhigh")) errors.Add($"llm.reasoningEffort must be none, low, high or empty");
         var allow = BrowserAllowlist();
         if (allow.Invalid.Count > 0) errors.Add("network.allowedHosts has invalid entries: " + string.Join(", ", allow.Invalid));
@@ -310,17 +342,23 @@ public sealed class ConsoleConfig
     /// (or the host listed in network.llmHosts). Returns an error message or null.</summary>
     public async Task<string?> CheckLlmEndpointAsync(Func<string, Task<IPAddress[]>>? resolve = null)
     {
+        if (await CheckPrivateEndpointAsync(Llm.BaseUrl, "LLM", resolve).ConfigureAwait(false) is { } llmProblem) return llmProblem;
+        return string.IsNullOrWhiteSpace(Stt.BaseUrl) ? null : await CheckPrivateEndpointAsync(Stt.BaseUrl, "음성 인식(STT)", resolve).ConfigureAwait(false);
+    }
+
+    private async Task<string?> CheckPrivateEndpointAsync(string baseUrl, string what, Func<string, Task<IPAddress[]>>? resolve)
+    {
         if (!Network.RequirePrivateLlm) return null;
-        if (!Uri.TryCreate(Llm.BaseUrl, UriKind.Absolute, out var u)) return "llm.baseUrl is invalid";
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var u)) return $"{what} 주소가 올바르지 않습니다";
         var host = u.Host.Trim('[', ']');
         if (new HostAllowlist(Network.LlmHosts).IsAllowed(host)) return null;
-        if (IPAddress.TryParse(host, out var ip)) return PrivateAddress.IsPrivate(ip) ? null : $"LLM 주소 {host}는 내부망 주소가 아닙니다";
+        if (IPAddress.TryParse(host, out var ip)) return PrivateAddress.IsPrivate(ip) ? null : $"{what} 주소 {host}는 내부망 주소가 아닙니다";
         IPAddress[] addrs;
         try { addrs = await (resolve ?? Dns.GetHostAddressesAsync)(host).ConfigureAwait(false); }
-        catch (Exception ex) { return $"LLM 호스트 {host}의 DNS 조회 실패: {ex.Message}"; }
-        if (addrs.Length == 0) return $"LLM 호스트 {host}의 주소가 없습니다";
+        catch (Exception ex) { return $"{what} 호스트 {host}의 DNS 조회 실패: {ex.Message}"; }
+        if (addrs.Length == 0) return $"{what} 호스트 {host}의 주소가 없습니다";
         var pub = addrs.Where(a => !PrivateAddress.IsPrivate(a)).ToList();
-        return pub.Count == 0 ? null : $"LLM 호스트 {host}가 외부 주소({string.Join(", ", pub)})로 조회됩니다 — 내부망 전용 콘솔은 사내 LLM만 사용합니다";
+        return pub.Count == 0 ? null : $"{what} 호스트 {host}가 외부 주소({string.Join(", ", pub)})로 조회됩니다 — 내부망 전용 콘솔은 사내 서비스만 사용합니다";
     }
 
     /// <summary>The core's environment (docs/PROTOCOL.md config table). The key is the only secret.</summary>

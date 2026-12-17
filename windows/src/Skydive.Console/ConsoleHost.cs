@@ -21,6 +21,8 @@ public sealed class TrackingDesktop : IDesktop
     public string? LastActionShot { get; private set; }
     /// <summary>Host rules checked before every action (read-only mode, watchdog); a reason refuses it.</summary>
     public Func<AgentAction, Element?, string?>? Policy { get; set; }
+    /// <summary>Answers an action instead of the desktop (rehearsal and guide modes): non-null = not performed.</summary>
+    public Func<AgentAction, Element?, ActionOutcome?>? Intercept { get; set; }
     /// <summary>The element of the latest click: the field a following "type" goes into.</summary>
     public Element? LastClicked { get; private set; }
     /// <summary>Screen rectangles to black out in screenshots: password fields of the latest observation.</summary>
@@ -48,6 +50,7 @@ public sealed class TrackingDesktop : IDesktop
             LastActionShot = Recorder.Shot("action", action.Describe(), Lookup(action.Target)?.Frame, Masks);
         if (Policy?.Invoke(action, target) is { } refusal) return ActionOutcome.Failure(refusal);
         if (action.Kind == "click") LastClicked = Lookup(action.Target);
+        if (Intercept?.Invoke(action, action.Kind == "type" ? target : Lookup(action.Target)) is { } answered) return answered;
         if (Supervise != null && !await Supervise(action, Lookup(action.Target), ct).ConfigureAwait(false))
             return ActionOutcome.Failure("the operator did not approve this action (supervised mode)");
         return await _inner.PerformAsync(action, ct).ConfigureAwait(false);
@@ -111,6 +114,33 @@ public sealed class ConsoleHost : IAsyncDisposable
     private Timer? _watchdog;
     private volatile bool _readOnly;
 
+    // ------------------------------------------------------------------ how actions run: 실행 / 리허설 / 안내
+    /// <summary>run = act; rehearse = decide every step but send no input (dry-run); guide = point at where the
+    /// operator should click and explain, never click (show-me).</summary>
+    public string ExecMode { get; private set; } = "run";
+    /// <summary>Show where a rehearsed or guided action would land (Windows: the agent cursor and a ring).</summary>
+    public Action<double[], string, string>? OnHint { get; set; }
+    private QuickCommands.Quick? _lastQuick;
+
+    public string? SetExecMode(string mode)
+    {
+        if (mode is not ("run" or "rehearse" or "guide")) return "실행 방식은 run, rehearse, guide 중 하나입니다";
+        ExecMode = mode;
+        _audit?.Write("mode", ("execMode", mode));
+        PublishMode();
+        return null;
+    }
+
+    private ActionOutcome? InterceptAction(AgentAction a, Element? target)
+    {
+        if (ExecMode == "run" || a.Kind is "wait" or "done" or "ask") return null;
+        var what = a.Describe(_cfg.Audit.LogTypedText);
+        if (target?.Frame is { Length: 4 } fr) OnHint?.Invoke(fr, $"{a.Describe()} {target.Label}".Trim(), ExecMode);
+        _audit?.Write(ExecMode == "guide" ? "guided_action" : "rehearsed_action", ("action", what), ("target", Target(target)));
+        Publish("log", new JsonObject { ["level"] = "info", ["message"] = (ExecMode == "guide" ? "🧭 안내: " : "🧪 리허설(실행 안 함): ") + a.Describe() + (target != null ? $" → {target.Role} “{ElementBudget.Truncate(target.Label, 60)}”" : "") });
+        return ActionOutcome.Success;
+    }
+
     // ------------------------------------------------------------------ change control (CR number, plans)
     private enum GoalKind { Normal, Planning, ExecutingPlan }
     private volatile GoalKind _goalKind = GoalKind.Normal;
@@ -121,7 +151,42 @@ public sealed class ConsoleHost : IAsyncDisposable
     public string? Ticket => _ticket;
     public ChangeControl.Plan? PendingPlan => _pendingPlan;
     /// <summary>Read-only while the agent writes a plan, whatever the mode switch says.</summary>
-    private bool EffectiveReadOnly => _readOnly || _goalKind == GoalKind.Planning;
+    private bool EffectiveReadOnly => _readOnly || _goalKind == GoalKind.Planning || _goalForceReadOnly;
+    /// <summary>The running goal is read-only whatever the switch says (an inspection job from another agent).</summary>
+    private volatile bool _goalForceReadOnly;
+    /// <summary>Who gave the running goal: null = the operator in the HUD, else e.g. "claude-code".</summary>
+    private string? _goalSource;
+    public string? GoalSource => _goalSource;
+    /// <summary>Nothing running, nothing queued, no plan waiting for a person.</summary>
+    public bool IsIdle { get { lock (_lock) return !_goalRunning && _queue.Count == 0 && _pendingPlan == null; } }
+
+    /// <summary>A command from another agent (see JobManager): tagged with its source in the audit log and HUD,
+    /// and optionally forced read-only for this goal.</summary>
+    public string? SayFrom(string source, string text, bool readOnly)
+    {
+        lock (_cmdLock)
+        {
+            lock (_lock) if (_goalRunning) return "실행 중인 명령이 있습니다";
+            if (_goalKind != GoalKind.Normal) _goalKind = GoalKind.Normal;
+            _goalSource = source;
+            _goalForceReadOnly = readOnly;
+            var err = SayLocked(text);
+            if (err != null) { _goalSource = null; _goalForceReadOnly = false; }
+            return err;
+        }
+    }
+
+    public string? RequestPlanFrom(string source, string goal)
+    {
+        _goalSource = source;
+        var err = RequestPlan(goal);
+        if (err != null) _goalSource = null;
+        return err;
+    }
+
+    /// <summary>Reads the screen now (no action), for another agent's question "what is on screen?".</summary>
+    public Task<Observation> ObserveNowAsync(CancellationToken ct = default) => _desktop.ObserveAsync(ct);
+    public string? ShotPath(string? name) => name != null && Recorder is { } r && !name.Contains('/') && !name.Contains('\\') ? Path.Combine(r.SessionDir, name) : null;
 
     /// <summary>Local clock (tests replace it).</summary>
     public Func<DateTime> Now { get; set; } = () => DateTime.Now;
@@ -144,7 +209,7 @@ public sealed class ConsoleHost : IAsyncDisposable
     {
         ["readOnly"] = _readOnly, ["changeWindowOpen"] = ChangeWindowOpen, ["changeWindow"] = ChangeWindowText,
         ["ticket"] = _ticket, ["ticketRequired"] = _cfg.Operations.ChangeTicket.Required, ["ticketLabel"] = _cfg.Operations.ChangeTicket.Label,
-        ["requirePlan"] = _cfg.Operations.RequirePlan,
+        ["requirePlan"] = _cfg.Operations.RequirePlan, ["execMode"] = ExecMode,
     });
 
     /// <summary>Sets (or clears, with an empty value) the session's change request number.</summary>
@@ -368,6 +433,7 @@ public sealed class ConsoleHost : IAsyncDisposable
         _log = log;
         if (cfg.Ui.ConfirmEveryAction) _desktop.Supervise = SuperviseAsync;
         _desktop.Policy = ActionPolicy;
+        _desktop.Intercept = InterceptAction;
         _windows = new ChangeWindows(cfg.Operations.ChangeWindows);
         _redactor = new Redactor(cfg.Audit.RedactPatterns.Count > 0 ? cfg.Audit.RedactPatterns : Redactor.DefaultPatterns);
         if (audit != null) audit.Redact = _redactor.Apply;
@@ -462,10 +528,18 @@ public sealed class ConsoleHost : IAsyncDisposable
 
     public string? Say(string text)
     {
+        if (QuickCommands.Parse(text, _lastQuick) is { } quick)
+        {
+            lock (_lock) if (_goalRunning) goto agent; // while acting, words go to the agent (it may be a correction)
+            _ = RunQuickAsync(quick, text.Trim());
+            return null;
+        }
+    agent:
         lock (_cmdLock)
         {
             // A plain command is never a plan run: plans start only through RequestPlan / ApprovePlan.
             if (_goalKind != GoalKind.Normal && !_goalRunning) _goalKind = GoalKind.Normal;
+            if (!_goalRunning) { _goalSource = null; _goalForceReadOnly = false; }
             return SayLocked(text);
         }
     }
@@ -481,9 +555,10 @@ public sealed class ConsoleHost : IAsyncDisposable
         CancelAllPending(); // a new command supersedes open supervised approvals
         var label = shown ?? text;
         var shot = Shot("command", label);
-        _audit?.Write("command", ("text", label), ("sent", shown != null ? text : null), ("readOnly", EffectiveReadOnly), ("ticket", _ticket),
+        _audit?.Write("command", ("text", label), ("sent", shown != null ? text : null), ("readOnly", EffectiveReadOnly), ("ticket", _ticket), ("source", _goalSource),
+            ("execMode", ExecMode == "run" ? null : ExecMode),
             ("planId", _goalKind == GoalKind.ExecutingPlan ? _runningPlan?.Id : null), ("shot", shot));
-        Publish("said", new JsonObject { ["text"] = label, ["shot"] = shot, ["readOnly"] = EffectiveReadOnly });
+        Publish("said", new JsonObject { ["text"] = label, ["shot"] = shot, ["readOnly"] = EffectiveReadOnly, ["source"] = _goalSource, ["execMode"] = ExecMode });
         if (shown == null) History?.Add(text);
         lock (_lock)
         {
@@ -493,10 +568,34 @@ public sealed class ConsoleHost : IAsyncDisposable
             _watchdogFired = false;
         }
         // The host enforces read-only mode anyway; telling the model avoids pointless attempts.
-        var spoken = _readOnly && _goalKind == GoalKind.Normal ? "[읽기 전용 모드: 화면을 조회만 하고 어떤 것도 입력·저장·변경하지 마세요] " + text : text;
+        var spoken = (_readOnly || _goalForceReadOnly) && _goalKind == GoalKind.Normal ? "[읽기 전용 모드: 화면을 조회만 하고 어떤 것도 입력·저장·변경하지 마세요] " + text : text;
+        if (_goalKind == GoalKind.Normal && ExecMode == "rehearse")
+            spoken = "[리허설 모드: 동작은 실제로 실행되지 않고 화면에 표시만 됩니다. 화면이 바뀌지 않아도 각 단계를 한 번씩 순서대로 표시하고, 마지막에 done의 summary로 단계와 승인이 필요한 지점을 요약하세요.] " + spoken;
+        else if (_goalKind == GoalKind.Normal && ExecMode == "guide")
+            spoken = "[안내 모드: 직접 조작하지 마세요. 사용자가 눌러야 할 곳 하나를 click으로 가리키면 화면에 표시됩니다. 가리킨 뒤 바로 done의 summary에 메뉴 경로와 할 일을 단계별로 설명하세요.] " + spoken;
         try { _session.Say(spoken, true); }
         catch (Exception ex) { _goalRunning = false; return "전송 실패: " + ex.Message; }
         return null;
+    }
+
+    /// <summary>A quick command: no model, but the same policy, audit trail and screenshots as an agent action.</summary>
+    private async Task RunQuickAsync(QuickCommands.Quick q, string text)
+    {
+        _lastQuick = q;
+        var shot = Shot("command", text);
+        _audit?.Write("command", ("text", text), ("quick", q.Name), ("readOnly", EffectiveReadOnly), ("shot", shot));
+        Publish("said", new JsonObject { ["text"] = text, ["shot"] = shot, ["readOnly"] = EffectiveReadOnly, ["quick"] = q.Name });
+        History?.Add(text);
+        ActionOutcome r;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            await _desktop.ObserveAsync().ConfigureAwait(false); // the target window for keys and scrolling
+            r = await _desktop.PerformAsync(q.Action).ConfigureAwait(false);
+        }
+        catch (Exception ex) { r = ActionOutcome.Failure(ex.Message); }
+        _audit?.Write("action", ("id", "quick"), ("action", q.Action.Describe()), ("quick", q.Name), ("ok", r.Ok), ("error", r.Error), ("shot", _desktop.LastActionShot));
+        Publish("quick", new JsonObject { ["name"] = q.Name, ["ok"] = r.Ok, ["error"] = r.Error, ["tookMs"] = sw.ElapsedMilliseconds, ["shot"] = _desktop.LastActionShot });
     }
 
     /// <summary>Speech started: the core observes and prefills while the user is still talking.</summary>
@@ -635,11 +734,21 @@ public sealed class ConsoleHost : IAsyncDisposable
         payload["reason"] = reason;
         var shot = Shot("confirm", action.Describe(), target?.Frame);
         payload["shot"] = shot;
+        // A close-up of what would be touched, shown inside the approval card (opendive's approval preview).
+        if (target?.Frame is { Length: 4 } fr && _desktop.Recorder is { } rec)
+            payload["zoom"] = rec.Shot("confirm-zoom", action.Describe(), fr, _desktop.Masks, Imaging.Around(fr, Math.Max(140, fr[2] * 0.6), Math.Max(70, fr[3] * 1.5)));
         _audit?.Write("confirm_request", ("id", id), ("action", action.Describe(_cfg.Audit.LogTypedText)), ("target", Target(target)), ("reason", reason), ("shot", shot));
         // Host rules answer before the operator is asked: no changes in read-only mode or outside a change window.
+        if (ExecMode != "run")
+        {
+            // Nothing will be sent anyway: show where the approval would be asked and go on.
+            _audit?.Write("would_confirm", ("id", id), ("action", action.Describe(_cfg.Audit.LogTypedText)), ("reason", reason), ("execMode", ExecMode));
+            Publish("log", new JsonObject { ["level"] = "warn", ["message"] = $"{(ExecMode == "guide" ? "🧭" : "🧪")} 실제 실행이면 여기서 승인을 받습니다: {action.Describe()} {target?.Label}" });
+            return Task.FromResult(true);
+        }
         var ops = _cfg.Operations;
         string? deny = _goalKind == GoalKind.Planning ? "계획 모드에서는 변경 동작을 실행하지 않습니다 (계획만 작성)"
-            : _readOnly ? "읽기 전용 모드에서는 변경 동작을 실행하지 않습니다"
+            : _readOnly || _goalForceReadOnly ? "읽기 전용 모드에서는 변경 동작을 실행하지 않습니다" + (_goalForceReadOnly && !_readOnly ? $" ({_goalSource} 작업은 조회 전용)" : "")
             : !ChangeWindowOpen ? $"변경 허용 시간({ChangeWindowText})이 아닙니다"
             : ops.ChangeTicket.Required && _ticket == null ? $"{ops.ChangeTicket.Label}가 없습니다 (HUD에서 입력)"
             : ops.RequirePlan && _goalKind != GoalKind.ExecutingPlan ? "승인된 변경 계획 없이 변경할 수 없습니다 (📋 계획으로 요청하세요)"
@@ -748,6 +857,8 @@ public sealed class ConsoleHost : IAsyncDisposable
                 Publish("finished", new JsonObject { ["summary"] = f.Summary, ["steps"] = f.Steps, ["ok"] = f.Ok, ["shot"] = shot });
                 _audit?.Write("goal_end", ("ok", f.Ok), ("steps", f.Steps), ("summary", f.Summary), ("shot", shot));
                 EndPlanGoal(f.Ok, f.Summary);
+                if (_goalKind == GoalKind.Normal && _pendingPlan == null) { _goalSource = null; }
+                _goalForceReadOnly = false;
                 _ = WriteTimelineFileAsync();
                 bool watchdog;
                 lock (_lock) { _goalRunning = false; _goalStart = null; watchdog = _watchdogFired; }

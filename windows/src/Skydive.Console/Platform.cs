@@ -110,6 +110,7 @@ public sealed class WindowsPlatform : IPlatform
     {
         host.OnActing = acting => _loop.MonitorInput = acting;
         host.OnAttention = _hud.BringToFront;
+        if (_cursor is { Available: true } cur) host.OnHint = (rect, _, _) => cur.Hint(rect);
         _loop.UserInput += kind => host.Stop(kind);
         _loop.Hotkey += _hud.BringToFront;
     }
