@@ -358,7 +358,12 @@ public sealed class SelfTest
         }, info: true);
 
         await shots.FlushAsync();
-        try { foreach (var p in Process.GetProcessesByName("msedge").Where(p => p.MainWindowTitle.Contains("Skydive Self-Test"))) p.CloseMainWindow(); } catch (Exception) { }
+        try
+        {
+            foreach (var p in Process.GetProcessesByName("msedge").Where(p => p.MainWindowTitle.Contains("Skydive Self-Test") || p.MainWindowTitle.Contains("(self-test)")))
+                p.CloseMainWindow();
+        }
+        catch (Exception) { }
         await app.StopAsync();
 
         int failed = _checks.Count(c => !c.Ok && !c.Info);

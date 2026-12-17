@@ -63,5 +63,8 @@ jobs:
         if: always()
         with:
           name: SkydiveVCF-selftest-report
-          path: ${{ runner.temp }}/selftest
+          # The throw-away Edge profile is locked while Edge lives and is not part of the report.
+          path: |
+            ${{ runner.temp }}/selftest
+            !${{ runner.temp }}/selftest/browser-profile
 
