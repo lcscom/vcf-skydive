@@ -10,7 +10,9 @@ namespace Skydive.Windows;
 ///
 /// A layered, click-through, topmost, no-activate tool window on its own message thread. Its arrow tip is the
 /// window's top-left pixel and the window is placed one pixel below-right of the target, so it never covers
-/// the point being clicked (hit tests there stay the target's). It is excluded from screen capture
+/// the point being clicked, and it is disabled (WS_DISABLED), which WindowFromPoint skips: the self-test on a
+/// real desktop showed that a transparent layered window still answers hit tests, so a list opening right under
+/// the previous click was "covered" by the arrow. It is excluded from screen capture
 /// (WDA_EXCLUDEFROMCAPTURE), so screenshots and the screen watcher do not see it; where that is unsupported
 /// (before Windows 10 2004 / Server 2022) <see cref="Rect"/> lets the capture blank it instead.
 /// It hides itself after a short idle time.</summary>
@@ -71,6 +73,14 @@ public sealed class AgentCursor : IDisposable
         PostMessage(_hwnd, MsgHint, IntPtr.Zero, IntPtr.Zero);
     }
 
+    /// <summary>Hide both overlays now (called from any thread before a hit test that landed on them).</summary>
+    public void HideNow()
+    {
+        if (_hwnd != IntPtr.Zero) ShowWindow(_hwnd, SW_HIDE);
+        if (_ringHwnd != IntPtr.Zero) ShowWindow(_ringHwnd, SW_HIDE);
+        _visible = false;
+    }
+
     /// <summary>The overlay's screen rectangle while visible, for captures that cannot exclude it.</summary>
     public RECT? Rect()
     {
@@ -98,11 +108,11 @@ public sealed class AgentCursor : IDisposable
             };
             RegisterClassEx(ref wc);
             _hwnd = CreateWindowEx(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                cls, "Skydive agent cursor", WS_POPUP, 0, 0, Sz, Sz, IntPtr.Zero, IntPtr.Zero, inst, IntPtr.Zero);
+                cls, "Skydive agent cursor", WS_POPUP | WS_DISABLED, 0, 0, Sz, Sz, IntPtr.Zero, IntPtr.Zero, inst, IntPtr.Zero);
             if (_hwnd == IntPtr.Zero) return;
             ExcludedFromCapture = SetWindowDisplayAffinity(_hwnd, WDA_EXCLUDEFROMCAPTURE);
             _ringHwnd = CreateWindowEx(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                cls, "Skydive agent hint", WS_POPUP, 0, 0, 1, 1, IntPtr.Zero, IntPtr.Zero, inst, IntPtr.Zero);
+                cls, "Skydive agent hint", WS_POPUP | WS_DISABLED, 0, 0, 1, 1, IntPtr.Zero, IntPtr.Zero, inst, IntPtr.Zero);
             if (_ringHwnd != IntPtr.Zero) SetWindowDisplayAffinity(_ringHwnd, WDA_EXCLUDEFROMCAPTURE);
             var screen = GetDC(IntPtr.Zero);
             _memDc = CreateCompatibleDC(screen);

@@ -62,7 +62,7 @@ public static class Native
     [DllImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool UpdateLayeredWindow(IntPtr hWnd, IntPtr hdcDst, ref POINT dst, ref SIZE size, IntPtr hdcSrc, ref POINT src, uint key, ref BLENDFUNCTION blend, uint flags);
     public const uint ULW_ALPHA = 0x2;
-    public const uint WS_POPUP = 0x80000000;
+    public const uint WS_POPUP = 0x80000000, WS_DISABLED = 0x08000000;
     public const uint WS_EX_LAYERED = 0x80000, WS_EX_TRANSPARENT = 0x20, WS_EX_TOPMOST = 0x8, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x08000000;
     public const uint WM_TIMER = 0x113, WM_NCHITTEST = 0x84;
     public const int SW_HIDE = 0;

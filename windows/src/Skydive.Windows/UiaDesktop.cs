@@ -637,15 +637,35 @@ public sealed class UiaDesktop : IDesktop, IDisposable
         return false;
     }
 
+    /// <summary>Hides the console's own overlays (agent cursor, hint ring) at once, when a hit test lands on one.</summary>
+    public Action? HideOverlays { get; set; }
+
     private POINT? VerifiedPoint(IUIAutomationElement el, double[]? rect)
     {
         if (rect == null || rect[2] < 1 || rect[3] < 1) return null;
         var p = new POINT((int)Math.Round(rect[0] + rect[2] / 2), (int)Math.Round(rect[1] + rect[3] / 2));
         var under = WindowFromPoint(p);
+        if (under != IntPtr.Zero && ProcessIdOf(under) == _ownPid && !_isOwnWindow(GetAncestor(under, GA_ROOT)) && HideOverlays != null)
+        {
+            // Our own overlay sits on the spot: take it away and look again (the target, not the arrow, must answer).
+            HideOverlays();
+            Thread.Sleep(30);
+            under = WindowFromPoint(p);
+        }
         if (!OnTargetSurface(under)) return null;
         var uia = Uia();
         IUIAutomationElement? node;
         try { node = uia.ElementFromPoint(p); } catch (COMException) { return null; }
+        try
+        {
+            if (node != null && (uint)UiaValues.Int(UiaValues.Current(node, UiaIds.ProcessId)) == _ownPid && HideOverlays != null)
+            {
+                HideOverlays();
+                Thread.Sleep(30);
+                node = uia.ElementFromPoint(p);
+            }
+        }
+        catch (COMException) { return null; }
         for (int i = 0; i < 15 && node != null; i++)
         {
             try

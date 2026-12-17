@@ -88,6 +88,7 @@ public sealed class WindowsPlatform : IPlatform
             if (_cursor.Available)
             {
                 _desktop.OnPointer = _cursor.Show;
+                _desktop.HideOverlays = _cursor.HideNow;
                 if (_watcher != null) _watcher.ExcludeAlso = _cursor.Rect;
             }
             else _warnings.Add("에이전트 커서 창을 만들지 못했습니다: 동작은 같고 보라색 커서만 보이지 않습니다");

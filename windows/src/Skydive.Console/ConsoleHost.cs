@@ -133,7 +133,8 @@ public sealed class ConsoleHost : IAsyncDisposable
 
     private ActionOutcome? InterceptAction(AgentAction a, Element? target)
     {
-        if (ExecMode == "run" || a.Kind is "wait" or "done" or "ask") return null;
+        // Opening the target app changes no data and is needed to see it: it runs in every mode.
+        if (ExecMode == "run" || a.Kind is "wait" or "done" or "ask" or "open_app") return null;
         var what = a.Describe(_cfg.Audit.LogTypedText);
         if (target?.Frame is { Length: 4 } fr) OnHint?.Invoke(fr, $"{a.Describe()} {target.Label}".Trim(), ExecMode);
         _audit?.Write(ExecMode == "guide" ? "guided_action" : "rehearsed_action", ("action", what), ("target", Target(target)));
@@ -853,15 +854,17 @@ public sealed class ConsoleHost : IAsyncDisposable
                 break;
             case LiveEvent.Finished f:
             {
-                var shot = Shot("result", f.Summary);
-                Publish("finished", new JsonObject { ["summary"] = f.Summary, ["steps"] = f.Steps, ["ok"] = f.Ok, ["shot"] = shot });
-                _audit?.Write("goal_end", ("ok", f.Ok), ("steps", f.Steps), ("summary", f.Summary), ("shot", shot));
-                EndPlanGoal(f.Ok, f.Summary);
-                if (_goalKind == GoalKind.Normal && _pendingPlan == null) { _goalSource = null; }
-                _goalForceReadOnly = false;
-                _ = WriteTimelineFileAsync();
+                // The goal is over before anyone hears about it: a client reacting to "finished" or to a plan
+                // (an operator's click, Claude Code's next job) must find the console free, not "still running".
                 bool watchdog;
                 lock (_lock) { _goalRunning = false; _goalStart = null; watchdog = _watchdogFired; }
+                var shot = Shot("result", f.Summary);
+                _audit?.Write("goal_end", ("ok", f.Ok), ("steps", f.Steps), ("summary", f.Summary), ("shot", shot));
+                _goalForceReadOnly = false;
+                Publish("finished", new JsonObject { ["summary"] = f.Summary, ["steps"] = f.Steps, ["ok"] = f.Ok, ["shot"] = shot });
+                EndPlanGoal(f.Ok, f.Summary);
+                if (_goalKind == GoalKind.Normal && _pendingPlan == null) { _goalSource = null; }
+                _ = WriteTimelineFileAsync();
                 if (!f.Ok && _cfg.Operations.StopQueueOnFailure && Queue.Count > 0)
                 {
                     _queuePaused = true;
