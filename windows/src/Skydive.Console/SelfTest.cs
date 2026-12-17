@@ -246,7 +246,8 @@ public sealed class SelfTest
             await desk.PerformAsync(AgentAction.Key("ctrl+l"));
             var r = await desk.PerformAsync(AgentAction.Type("www.example.com\n"));
             await desk.PerformAsync(AgentAction.Key("esc"));
-            return (!r.Ok, r.Ok ? "입력되면 안 되는데 입력됨" : "거부: " + r.Error);
+            // Refused by the address-bar rule itself, not by an earlier guard (e.g. the password field).
+            return (!r.Ok && r.Error?.Contains("address bar") == true, r.Ok ? "입력되면 안 되는데 입력됨" : "거부: " + r.Error);
         });
 
         await Step("허용 목록 밖 페이지 차단", async () =>

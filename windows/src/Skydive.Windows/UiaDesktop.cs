@@ -679,9 +679,9 @@ public sealed class UiaDesktop : IDesktop, IDisposable
             catch (COMException) { return "no element has keyboard focus: click the text field first"; }
             var fpid = (uint)UiaValues.Int(UiaValues.Current(focused, UiaIds.ProcessId));
             if (fpid != _observedPid) return "keyboard focus is not in the target window: click the text field first";
-            if (UiaValues.Bool(UiaValues.Current(focused, UiaIds.IsPassword)) || _passwordArmed || FocusOnPasswordEntry(focused))
-                return PasswordError;
             bool omnibox = _observedBrowser && UiaValues.Str(UiaValues.Current(focused, UiaIds.ClassName)) == "OmniboxViewViews";
+            if (UiaValues.Bool(UiaValues.Current(focused, UiaIds.IsPassword)) || (!omnibox && (_passwordArmed || FocusOnPasswordEntry(focused))))
+                return PasswordError;
             if (_pageBlocked && !omnibox) return BlockedPageError;
             if (omnibox)
             {
@@ -730,6 +730,8 @@ public sealed class UiaDesktop : IDesktop, IDisposable
         if (chord.BlockedOnConsole() is { } why) return ActionOutcome.Failure(why);
         if (_passwordArmed && chord.Normalised is "ctrl+v" or "shift+insert" or "ctrl+shift+v")
             return ActionOutcome.Failure(PasswordError);
+        // Keys that move focus away from the field the agent clicked (next field, address bar, close).
+        if (chord.Normalised is "tab" or "shift+tab" or "ctrl+l" or "alt+d" or "f6" or "escape" or "esc") _passwordArmed = false;
         if (_pageBlocked && !chord.IsBrowserNavigation() && !(chord.Normalised == "enter" && FocusIsOmnibox()))
             return ActionOutcome.Failure(BlockedPageError);
         var vks = chord.ToVirtualKeys();
