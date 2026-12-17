@@ -17,7 +17,8 @@ namespace Skydive.Windows;
 [SupportedOSPlatform("windows")]
 public sealed class AgentCursor : IDisposable
 {
-    private const int Sz = AgentCursorArt.Size;
+    private int Sz = AgentCursorArt.Size;
+    private double _scale = 1.0;
     private const uint MsgShow = WM_APP + 1, MsgQuit = WM_APP + 2;
     private static readonly UIntPtr GlideTimer = new(1), IdleTimer = new(2), PressTimer = new(3);
 
@@ -67,6 +68,9 @@ public sealed class AgentCursor : IDisposable
         try
         {
             var inst = GetModuleHandle(null);
+            // The process is per-monitor DPI aware: draw the arrow at the system scale so it is not tiny at 150 %.
+            try { _scale = Math.Max(1.0, GetDpiForSystem() / 96.0); } catch (EntryPointNotFoundException) { _scale = 1.0; }
+            Sz = AgentCursorArt.SizeFor(_scale);
             _proc = WindowProc;
             var cls = "SkydiveAgentCursor";
             var wc = new WNDCLASSEX
@@ -84,8 +88,8 @@ public sealed class AgentCursor : IDisposable
             var screen = GetDC(IntPtr.Zero);
             _memDc = CreateCompatibleDC(screen);
             ReleaseDC(IntPtr.Zero, screen);
-            _bmpNormal = MakeBitmap(AgentCursorArt.Render(false), out _bitsNormal);
-            _bmpPressed = MakeBitmap(AgentCursorArt.Render(true), out _bitsPressed);
+            _bmpNormal = MakeBitmap(AgentCursorArt.Render(false, _scale), out _bitsNormal);
+            _bmpPressed = MakeBitmap(AgentCursorArt.Render(true, _scale), out _bitsPressed);
         }
         finally
         {

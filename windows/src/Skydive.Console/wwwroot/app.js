@@ -193,6 +193,9 @@
       case "mode":
         applyMode(ev);
         break;
+      case "plan":
+        onPlan(ev);
+        break;
       case "queue":
         renderQueue(ev.items || [], ev.paused);
         break;
@@ -217,6 +220,8 @@
       ["입력", ev.kind === "type" ? ev.text : ""],
       ["위치", [ev.app, ev.url].filter(Boolean).join(" · ")],
       ["사유", reasonKo(ev.reason)],
+      ["변경요청", ev.ticket || ""],
+      ["계획", ev.planId ? `승인된 계획 ${ev.planId} 실행 중` : ""],
     ];
     for (const [k, v] of rows) {
       if (!v) continue;
@@ -312,7 +317,101 @@
     }));
   }
 
+  // ---------------------------------------------------------------- change control
+  let pendingPlan = null;
+  let mode = {};
+  function renderCr() {
+    const box = $("cr");
+    const inputEl = $("cr-input");
+    $("cr-label").textContent = mode.ticketLabel || "변경요청 번호";
+    if (document.activeElement !== inputEl) inputEl.value = mode.ticket || "";
+    inputEl.classList.toggle("set", !!mode.ticket);
+    box.classList.toggle("missing", !!mode.ticketRequired && !mode.ticket);
+    const flags = $("cr-flags");
+    flags.replaceChildren();
+    if (mode.ticketRequired) { const f = el("span", "flag" + (mode.ticket ? "" : " need"), mode.ticket ? "CR 필수 ✓" : "CR 필수"); f.title = "변경 승인에 변경요청 번호가 필요합니다"; flags.appendChild(f); }
+    if (mode.requirePlan) { const f = el("span", "flag need", "계획 승인 필수"); f.title = "변경은 📋 계획 → 승인 → 실행으로만 할 수 있습니다"; flags.appendChild(f); }
+  }
+  async function setTicket() {
+    try {
+      const r = await api("/api/ticket", { ticket: $("cr-input").value.trim() });
+      mode.ticket = r.ticket; renderCr();
+      add(el("div", "sys", r.ticket ? `변경요청 번호 ${r.ticket} 적용` : "변경요청 번호를 해제했습니다"));
+    } catch (e) { add(el("div", "log error", e.message)); }
+  }
+  async function requestPlan() {
+    const text = input.value.trim();
+    if (!text) { input.focus(); return; }
+    try { await api("/api/plan", { text }); input.value = ""; hideParams(); }
+    catch (e) { add(el("div", "log error", e.message)); }
+  }
+  function onPlan(ev) {
+    const box = $("plan");
+    if (ev.state === "writing") {
+      pendingPlan = null;
+      box.classList.add("writing");
+      $("plan-title").textContent = "변경 계획 작성 중 (읽기 전용)";
+      $("plan-id").textContent = "";
+      $("plan-goal").textContent = ev.goal;
+      $("plan-text").textContent = "에이전트가 화면을 조회하며 계획을 쓰고 있습니다. 이 단계에서는 아무것도 변경하지 않습니다.";
+      $("plan-meta").textContent = "";
+      box.classList.remove("hidden");
+      return;
+    }
+    if (ev.state === "ready" || ev.state === "failed") {
+      box.classList.remove("writing");
+      pendingPlan = ev.state === "ready" ? ev : null;
+      $("plan-title").textContent = ev.state === "ready" ? "변경 계획 — 검토 후 승인" : "변경 계획을 만들지 못했습니다";
+      $("plan-id").textContent = ev.id || "";
+      $("plan-goal").textContent = "작업: " + (ev.goal || "");
+      $("plan-text").textContent = ev.text || "(내용 없음)";
+      const meta = $("plan-meta");
+      meta.classList.toggle("problem", !!ev.problem);
+      meta.textContent = ev.problem ? ev.problem
+        : `${ev.steps}단계 · SHA-256 ${String(ev.sha256 || "").slice(0, 16)}… · 승인하면 이 계획만 실행합니다` + (ev.ticketRequired && !mode.ticket ? ` · ${ev.ticketLabel || "변경요청 번호"}를 먼저 입력하세요` : "");
+      $("plan-reason-wrap").classList.toggle("hidden", !ev.needReason);
+      $("plan-reason").value = ""; $("plan-note").value = ""; $("plan-err").textContent = "";
+      $("btn-plan-approve").disabled = ev.state !== "ready";
+      box.classList.remove("hidden");
+      scrollDown();
+      return;
+    }
+    if (ev.state === "running") {
+      box.classList.add("hidden");
+      add(el("div", "sys", `승인된 계획 ${ev.id} 실행 시작`));
+    } else if (ev.state === "closed") {
+      if (!pendingPlan || pendingPlan.id === ev.id) box.classList.add("hidden");
+    } else if (ev.state === "done") {
+      add(el("div", "sys", `계획 ${ev.id} 실행 ${ev.ok ? "완료" : "미완료"} — 결과서 2.1에 기록됩니다`));
+    }
+  }
+  async function planDecision(kind) {
+    if (!pendingPlan) { $("plan").classList.add("hidden"); return; }
+    const id = pendingPlan.id;
+    try {
+      if (kind === "approve") await api("/api/plan/approve", { id, reason: $("plan-reason").value.trim() });
+      else {
+        const note = kind === "revise" ? $("plan-note").value.trim() : "";
+        if (kind === "revise" && !note) { $("plan-err").textContent = "무엇을 고칠지 수정 요청에 적으세요"; $("plan-note").focus(); return; }
+        await api("/api/plan/reject", { id, note });
+        if (kind === "reject") { $("plan").classList.add("hidden"); add(el("div", "log warn", `계획 ${id} 반려 — 실행하지 않습니다`)); }
+      }
+      pendingPlan = null;
+    } catch (e) { $("plan-err").textContent = e.message; }
+  }
+  async function buildEvidence() {
+    const b = $("btn-evidence");
+    b.disabled = true; b.textContent = "만드는 중…";
+    try {
+      const r = await api("/api/evidence", {});
+      add(el("div", "sys", `증적 패키지: ${r.file} (파일 ${r.files}개 · 감사 ${r.auditLines}행 · 스크린샷 ${r.shots}장 · manifest ${String(r.manifestSha256).slice(0, 12)}…)`));
+    } catch (e) { add(el("div", "log error", e.message)); }
+    finally { b.disabled = false; b.textContent = "증적 패키지 만들기"; }
+  }
+
   function applyMode(m) {
+    mode = Object.assign(mode, m);
+    renderCr();
     $("readonly").checked = !!m.readOnly;
     let badge = $("ro-badge");
     if (!badge) { badge = el("span", "pill ro", ""); badge.id = "ro-badge"; stateEl.before(badge); }
@@ -464,6 +563,8 @@
     if (status.recording) sl.appendChild(el("span", "good", "📷 녹화"));
     if (status.syslog) sl.appendChild(el("span", status.syslog.error ? "bad" : "good", status.syslog.error ? "SIEM ✕" : "SIEM ✓"));
     applyMode(status);
+    if (status.pendingPlan && (!pendingPlan || pendingPlan.id !== status.pendingPlan.id))
+      onPlan(Object.assign({ state: "ready", needReason: status.requireReason, ticketRequired: status.ticketRequired, ticketLabel: status.ticketLabel }, status.pendingPlan));
     renderQueue(status.queue || [], status.queuePaused);
     if (status.supervised) sl.appendChild(el("span", "bad", "감독 모드"));
     // drawer
@@ -504,6 +605,13 @@
   // ---------------------------------------------------------------- wiring
   $("btn-run").onclick = run;
   $("btn-queue").onclick = enqueue;
+  $("btn-plan").onclick = requestPlan;
+  $("btn-plan-approve").onclick = () => planDecision("approve");
+  $("btn-plan-reject").onclick = () => planDecision("reject");
+  $("btn-plan-revise").onclick = () => planDecision("revise");
+  $("btn-evidence").onclick = buildEvidence;
+  $("cr-set").onclick = setTicket;
+  $("cr-input").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); setTicket(); } });
   $("btn-queue-clear").onclick = () => api("/api/queue/clear", {}).catch(() => {});
   $("btn-queue-resume").onclick = () => api("/api/queue/resume", {}).catch(() => {});
   $("readonly").onchange = () => api("/api/mode", { readOnly: $("readonly").checked }).catch((e) => add(el("div", "log error", e.message)));
@@ -555,6 +663,7 @@
     showParams(rb.text);
   };
   input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.shiftKey && !e.isComposing) { e.preventDefault(); requestPlan(); return; }
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); enqueue(); return; }
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); run(); return; }
     // ↑/↓ recall earlier commands while the input is empty or showing a recalled one

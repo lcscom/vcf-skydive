@@ -1,3 +1,4 @@
+using Skydive.Policy;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
@@ -127,9 +128,6 @@ public static class ConfigFileAcl
         new(WellKnownSidType.WorldSid, null), new(WellKnownSidType.InteractiveSid, null),
     };
 
-    private const FileSystemRights Dangerous = FileSystemRights.WriteData | FileSystemRights.AppendData | FileSystemRights.Delete
-        | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership | FileSystemRights.WriteAttributes | FileSystemRights.WriteExtendedAttributes;
-
     /// <summary>Principals other than administrators/SYSTEM that may change the file or its folder.</summary>
     public static List<string> WritableBy(string path)
     {
@@ -140,13 +138,15 @@ public static class ConfigFileAcl
         {
             foreach (FileSystemAccessRule r in sec.GetAccessRules(true, true, typeof(SecurityIdentifier)))
             {
-                if (r.AccessControlType != AccessControlType.Allow || (r.FileSystemRights & Dangerous) == 0) continue;
+                // An inherit-only entry grants nothing on this object itself (the file's own ACL is checked too).
+                if (r.PropagationFlags.HasFlag(PropagationFlags.InheritOnly)) continue;
+                if (r.AccessControlType != AccessControlType.Allow || !AclRights.CanChange((int)r.FileSystemRights)) continue;
                 var sid = (SecurityIdentifier)r.IdentityReference;
                 bool ordinary = Ordinary.Contains(sid) || (!iAmAdmin && sid == me.User);
                 if (!ordinary) continue;
                 string name;
                 try { name = sid.Translate(typeof(NTAccount)).Value; } catch (IdentityNotMappedException) { name = sid.Value; }
-                problems.Add($"{what}: {name} ({r.FileSystemRights})");
+                problems.Add($"{what}: {name} ({AclRights.Describe((int)r.FileSystemRights)})");
             }
         }
         Check(new FileInfo(path).GetAccessControl(), "파일");

@@ -112,7 +112,13 @@
     "approverGroup": "",
     "goalTimeoutSec": 600,
     "maxActionsPerGoal": 80,
-    "stopQueueOnFailure": true
+    "stopQueueOnFailure": true,
+    "requirePlan": false,
+    "changeTicket": {
+      "required": false,
+      "pattern": "^[A-Za-z]{2,8}-?\\d{3,12}$",
+      "label": "변경요청 번호"
+    }
   },
   "recording": {
     "enabled": true,

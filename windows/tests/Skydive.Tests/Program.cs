@@ -115,6 +115,25 @@ public static class Tests
         A.True(art[o] > art[o + 2] && art[o + 2] > art[o + 1], "violet body");
         var pressed = AgentCursorArt.Render(true);
         A.True(pressed[o + 1] > art[o + 1], "pressed is brighter");
+        // High DPI: 150 % gives a 48 px picture, same shape at the same relative spot.
+        A.Eq(48, AgentCursorArt.SizeFor(1.5));
+        var big = AgentCursorArt.Render(false, 1.5);
+        A.Eq(48 * 48 * 4, big.Length);
+        A.True(big[(18 * 48 + 6) * 4 + 3] == 255, "scaled body is opaque");
+        A.Eq(0, big[(3 * 48 + 45) * 4 + 3], "scaled outside is transparent");
+    }
+
+    public static void T_Acl_Rights_Map_Generic_Bits()
+    {
+        // 0xE0010000 = GENERIC_READ|WRITE|EXECUTE|DELETE, as an inherited ACE shows it.
+        A.Eq("수정", AclRights.Describe(-536805376));
+        A.True(AclRights.CanChange(unchecked((int)0x40000000)), "generic write can change");
+        A.False(AclRights.CanChange(unchecked((int)0xA0000000)), "generic read+execute cannot");
+        A.Eq("모든 권한", AclRights.Describe(0x10000000));
+        A.Eq("모든 권한", AclRights.Describe(AclRights.FullControl));
+        A.Eq("쓰기", AclRights.Describe(AclRights.AppendData | AclRights.Synchronize));
+        A.Eq("삭제·권한 변경", AclRights.Describe(AclRights.Delete | AclRights.WriteDac));
+        A.False(AclRights.CanChange(AclRights.ReadAndExecute));
     }
 
     public static void T_Protocol_Parses_Core_Messages()
@@ -607,6 +626,112 @@ public static class Tests
         A.Eq(SimulatedDesktop.Status.Deleted, desk.NoteStatus);
         A.Contains(ReadAudit(audit), "\"approver2\":\"kim.second\"");
         await host.DisposeAsync(); // stop the agent and flush before closing the log
+        audit.Dispose();
+        Cleanup(dir);
+    }
+
+    public static void T_Change_Control_Rules()
+    {
+        var t = new ConsoleConfig.ChangeTicketSection();
+        A.Eq(("CHG0012345", (string?)null), ChangeControl.CheckTicket(" chg0012345 ", t));
+        A.Eq("CR-2026", ChangeControl.CheckTicket("cr-2026", t).Ticket);
+        A.True(ChangeControl.CheckTicket("", t).Error != null, "empty");
+        A.True(ChangeControl.CheckTicket("CHG 1; DROP", t).Error != null, "format");
+        var sn = new ConsoleConfig.ChangeTicketSection { Pattern = @"^CHG\d{7}$" };
+        A.True(ChangeControl.CheckTicket("CHG1234567", sn).Error == null);
+        A.True(ChangeControl.CheckTicket("CR-1234567", sn).Error != null, "custom pattern");
+        A.Eq("번호가 붙은 단계가 없습니다 (계획을 다시 요청하세요)", ChangeControl.PlanProblem(true, "그냥 하면 됩니다"));
+        A.Eq("계획 작성이 완료되지 않았습니다", ChangeControl.PlanProblem(false, "1. a"));
+        A.Eq(null, ChangeControl.PlanProblem(true, "현재 상태: x\n1. a\n2) b"));
+        var p = ChangeControl.MakePlan(7, "목표", " 현재 상태: x\n1. a\n2) b\n검증: c ", new DateTimeOffset(2026, 12, 17, 9, 0, 0, TimeSpan.FromHours(9)));
+        A.Eq("P1217-007", p.Id);
+        A.Eq(2, p.Steps);
+        A.Eq(AuditLog.Sha256Hex("목표\n현재 상태: x\n1. a\n2) b\n검증: c"), p.Sha256, "hash over goal and trimmed text");
+        A.Contains(ChangeControl.PlanRequest("세그먼트 추가"), "[계획 모드");
+        var ex = ChangeControl.ExecuteApproved(p, "CHG0012345");
+        A.Contains(ex, "P1217-007 (CHG0012345)");
+        A.Contains(ex, "1. a");
+        A.False(ConsoleConfig.Parse("{\"operations\":{\"changeTicket\":{\"pattern\":\"(\"}}}").Validate(RepoRoot()).Errors.Count == 0, "bad regex rejected");
+    }
+
+    public static async Task T_Host_Ticket_And_Plan_Required_Deny_Direct_Changes()
+    {
+        var (host, desk, audit, dir, ev) = await StartHost(c => { c.Operations.RequirePlan = true; c.Operations.ChangeTicket.Required = true; });
+        await using var _ = host;
+        host.Say("메모에 '정리' 라고 쓰고 저장해줘");
+        await Next(ev, "finished");
+        A.Contains(ReadAudit(audit), "변경요청 번호가 없습니다");
+        A.Contains(host.SetTicket("CHG 1; x")!, "형식");
+        A.Eq(null, host.SetTicket("chg0012345"));
+        A.Eq("CHG0012345", host.Ticket);
+        host.Say("메모에 '정리' 라고 쓰고 저장해줘");
+        await Next(ev, "finished");
+        A.Contains(ReadAudit(audit), "승인된 변경 계획 없이");
+        A.True(desk.NoteStatus != SimulatedDesktop.Status.Saved, "nothing saved without a plan");
+        await host.DisposeAsync();
+        audit.Dispose();
+        Cleanup(dir);
+    }
+
+    public static async Task T_Host_Plan_Approve_Execute_And_Evidence()
+    {
+        var (host, desk, audit, dir, ev) = await StartHost(c => { c.Operations.RequirePlan = true; c.Operations.ChangeTicket.Required = true; });
+        await using var _ = host;
+        A.Eq(null, host.RequestPlan("NSX에 web-seg-02 세그먼트 만들어줘"));
+        A.Eq("writing", (await Next(ev, "plan"))["state"]!.GetValue<string>());
+        var plan = await Next(ev, "plan");
+        A.Eq("ready", plan["state"]!.GetValue<string>(), plan.ToJsonString());
+        A.Eq(3, plan["steps"]!.GetValue<int>());
+        var id = plan["id"]!.GetValue<string>();
+        A.True(desk.NoteStatus != SimulatedDesktop.Status.Saved, "planning changed nothing");
+        A.Contains(host.ApprovePlan(id, "CAB 승인")!, "변경요청 번호");
+        host.SetTicket("CHG0012345");
+        A.Eq("승인 사유를 입력하세요", host.ApprovePlan(id, ""));
+        A.Contains(host.ApprovePlan("P0000-000", "x")!, "승인할 계획이 없습니다");
+        A.Eq(null, host.ApprovePlan(id, "CAB 승인"));
+        A.Eq("running", (await Next(ev, "plan"))["state"]!.GetValue<string>());
+        var c = await Next(ev, "confirm");
+        A.Eq(id, c["planId"]?.GetValue<string>(), "gate shows the approved plan");
+        A.Eq("CHG0012345", c["ticket"]?.GetValue<string>());
+        A.Eq(null, host.Answer(c["id"]!.GetValue<string>(), true, "계획 2단계", "kim.second"));
+        var done = await Next(ev, "plan");
+        A.Eq("done", done["state"]!.GetValue<string>());
+        var log = ReadAudit(audit);
+        A.Contains(log, "\"type\":\"plan_approved\"");
+        A.Contains(log, "\"type\":\"plan_executed\"");
+        A.Contains(log, $"\"planId\":\"{id}\"");
+        A.Contains(log, "\"ticket\":\"CHG0012345\"");
+        A.Contains(host.ApprovePlan(id, "again")!, "승인할 계획이 없습니다");
+
+        var report = await host.ReportMarkdownAsync() ?? "";
+        A.Contains(report, "| 변경요청 번호 | CHG0012345 |");
+        A.Contains(report, "## 2.1 변경 계획");
+        A.Contains(report, "**승인된 계획 " + id + "**");
+        A.Contains(report, $"📋 계획 {id} 작성 (3단계");
+
+        // Evidence package: builds, verifies, and any change is caught.
+        var r = await host.BuildEvidenceAsync();
+        A.True(r.AuditLines > 10 && File.Exists(r.Path), "built " + r.Path);
+        var chk = Evidence.Verify(r.Path);
+        A.True(chk.Ok, string.Join("; ", chk.Problems));
+        A.True(chk.Facts.Any(f => f.Contains("CHG0012345")), "tickets in manifest");
+        var bad = r.Path.Replace(".zip", "-tampered.zip");
+        File.Copy(r.Path, bad);
+        using (var z = System.IO.Compression.ZipFile.Open(bad, System.IO.Compression.ZipArchiveMode.Update))
+        {
+            var a = z.GetEntry("audit/session.jsonl")!;
+            string text;
+            using (var sr = new StreamReader(a.Open())) text = sr.ReadToEnd();
+            var lines = text.Split('\n').Where(l => l.Length > 0).ToList();
+            lines.RemoveAt(lines.Count / 2); // drop one record
+            a.Delete();
+            using (var sw = new StreamWriter(z.CreateEntry("audit/session.jsonl").Open())) sw.Write(string.Join("\n", lines) + "\n");
+        }
+        var chk2 = Evidence.Verify(bad);
+        A.False(chk2.Ok);
+        A.True(chk2.Problems.Any(p => p.Contains("기록이 빠졌습니다")), string.Join("; ", chk2.Problems));
+        A.True(chk2.Problems.Any(p => p.Contains("audit/session.jsonl: 내용이 바뀌었습니다")), "file hash");
+        await host.DisposeAsync();
         audit.Dispose();
         Cleanup(dir);
     }

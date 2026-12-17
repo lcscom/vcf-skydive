@@ -60,8 +60,44 @@ echo "$HTML" | grep -q "작업 타임라인" && echo "  ok    timeline page: $(e
 FIRST="$(echo "$HTML" | grep -o 'name=0001_[^&"]*' | head -1 | cut -d= -f2)"
 [[ -n "$FIRST" && "$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/shot?name=$FIRST&t=$T")" == "200" ]] && echo "  ok    screenshot served: $FIRST"
 [[ "$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/shot?name=..%2F..%2Fconsole.json&t=$T")" == "404" ]] && echo "  ok    no path traversal through /api/shot"
+# Change control over the HUD API: ticket -> read-only plan -> approval -> run -> evidence package.
+post() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "X-Skydive-Token: $T" -H 'Content-Type: application/json' --data-binary "$2" "$URL$1"; }
+curl -sN "$URL/api/events?t=$T" > "$CFG.sse2" &
+SSE=$!
+sleep 0.3
+[[ "$(post /api/ticket '{"ticket":"chg 1; x"}')" == "400" && "$(post /api/ticket '{"ticket":"chg0012345"}')" == "200" ]] && echo "  ok    change request number validated and set"
+post /api/plan '{"text":"NSX에 web-seg-02 세그먼트 만들어줘"}' >/dev/null
+for _ in $(seq 100); do grep -q '"state":"ready"' "$CFG.sse2" && break; sleep 0.1; done
+ev() { python3 -c 'import json,sys
+for l in open(sys.argv[1], encoding="utf-8"):
+    if not l.startswith("data: "): continue
+    e = json.loads(l[6:])
+    if e.get("type") == sys.argv[2] and all(str(e.get(k)) == v for k, v in (a.split("=", 1) for a in sys.argv[4:])):
+        print(e.get(sys.argv[3], "")); break' "$CFG.sse2" "$@"; }
+PLAN="$(ev plan id state=ready)"
+[[ -n "$PLAN" ]] && echo "  ok    plan $PLAN written in read-only mode"
+[[ "$(post /api/plan/approve "{\"id\":\"$PLAN\",\"reason\":\"\"}")" == "400" ]] && echo "  ok    plan approval needs a reason"
+post /api/plan/approve "{\"id\":\"$PLAN\",\"reason\":\"CAB 승인\"}" >/dev/null
+for _ in $(seq 100); do grep -q '"type":"confirm"' "$CFG.sse2" && break; sleep 0.1; done
+CID="$(ev confirm id planId="$PLAN")"
+post /api/confirm "{\"id\":\"$CID\",\"approved\":true,\"reason\":\"계획 단계\",\"approver\":\"kim.second\"}" >/dev/null
+for _ in $(seq 100); do grep -q '"state":"done"' "$CFG.sse2" && break; sleep 0.1; done
+kill $SSE 2>/dev/null || true
+grep -q '"state":"done"' "$CFG.sse2" && echo "  ok    approved plan $PLAN ran (gate confirm $CID answered)"
+EVZ="$(curl -s -X POST -H "X-Skydive-Token: $T" "$URL/api/evidence" | python3 -c 'import json,sys; print(json.load(sys.stdin)["file"])')"
 AUDIT="$(ls "$CFG.audit"/audit-*.jsonl | head -1)"
 kill $CONSOLE; wait $CONSOLE 2>/dev/null || true; CONSOLE=""
+dotnet "$WIN/src/Skydive.Console/bin/Debug/net8.0/SkydiveVcf.dll" --verify-evidence "$EVZ" | tail -1 | sed 's/^/  ok    evidence: /'
+python3 - "$EVZ" <<'PY'
+import sys, zipfile, shutil
+src = sys.argv[1]; bad = src.replace(".zip", "-bad.zip")
+with zipfile.ZipFile(src) as zi, zipfile.ZipFile(bad, "w") as zo:
+    for it in zi.infolist():
+        data = zi.read(it.filename)
+        if it.filename == "report.md": data = data.replace("CAB".encode(), "XYZ".encode())
+        zo.writestr(it, data)
+PY
+if ! dotnet "$WIN/src/Skydive.Console/bin/Debug/net8.0/SkydiveVcf.dll" --verify-evidence "${EVZ%.zip}-bad.zip" >/dev/null; then echo "  ok    evidence: an edited report.md is caught"; else echo "  FAIL  edited evidence passed"; exit 1; fi
 dotnet "$WIN/src/Skydive.Console/bin/Debug/net8.0/SkydiveVcf.dll" --verify-audit "$AUDIT" | sed 's/^/  ok    audit: /'
 SHOTS="$(ls -d "$CFG.audit"/shots/*/* | head -1)"
 echo "  ok    $(ls "$SHOTS"/*.jpg | wc -l) screenshots + $(ls "$SHOTS"/timeline.html | wc -l) timeline.html in $SHOTS"

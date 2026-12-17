@@ -69,15 +69,22 @@ public static class AgentCursorArt
         (0, 0), (0, 21), (4.8, 16.6), (8.2, 24.6), (12.8, 22.6), (9.4, 15), (15.6, 15),
     };
 
-    public static byte[] Render(bool pressed)
+    /// <summary>Pixel size of the picture at a display scale (1.0 = 96 DPI), so the arrow keeps its size on
+    /// high-DPI screens.</summary>
+    public static int SizeFor(double scale) => (int)Math.Ceiling(Size * Math.Clamp(scale, 1.0, 4.0));
+
+    public static byte[] Render(bool pressed) => Render(pressed, 1.0);
+
+    public static byte[] Render(bool pressed, double scale)
     {
-        var px = new byte[Size * Size * 4];
-        double scale = 1.0;
+        scale = Math.Clamp(scale, 1.0, 4.0);
+        int n = SizeFor(scale);
+        var px = new byte[n * n * 4];
         // Fill colour: violet; brighter while "pressed" (the click itself).
         (byte R, byte G, byte B) fill = pressed ? ((byte)0xB0, (byte)0x7C, (byte)0xFF) : ((byte)0x7C, (byte)0x3A, (byte)0xED);
         const int ss = 4; // supersampling per axis
-        for (int y = 0; y < Size; y++)
-        for (int x = 0; x < Size; x++)
+        for (int y = 0; y < n; y++)
+        for (int x = 0; x < n; x++)
         {
             int inFill = 0, inEdge = 0, inShadow = 0;
             for (int sy = 0; sy < ss; sy++)
@@ -95,7 +102,7 @@ public static class AgentCursorArt
             if (a <= 0) continue;
             // Premultiplied colour = Σ coverage·colour.
             double r = aFill * fill.R + aEdge * 255, g = aFill * fill.G + aEdge * 255, b = aFill * fill.B + aEdge * 255;
-            int i = (y * Size + x) * 4;
+            int i = (y * n + x) * 4;
             px[i] = (byte)Math.Min(255, Math.Round(b));
             px[i + 1] = (byte)Math.Min(255, Math.Round(g));
             px[i + 2] = (byte)Math.Min(255, Math.Round(r));

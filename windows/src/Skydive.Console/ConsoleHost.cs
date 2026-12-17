@@ -111,6 +111,18 @@ public sealed class ConsoleHost : IAsyncDisposable
     private Timer? _watchdog;
     private volatile bool _readOnly;
 
+    // ------------------------------------------------------------------ change control (CR number, plans)
+    private enum GoalKind { Normal, Planning, ExecutingPlan }
+    private volatile GoalKind _goalKind = GoalKind.Normal;
+    private string? _ticket;
+    private long _planSeq;
+    private string? _planGoal;
+    private ChangeControl.Plan? _pendingPlan, _runningPlan;
+    public string? Ticket => _ticket;
+    public ChangeControl.Plan? PendingPlan => _pendingPlan;
+    /// <summary>Read-only while the agent writes a plan, whatever the mode switch says.</summary>
+    private bool EffectiveReadOnly => _readOnly || _goalKind == GoalKind.Planning;
+
     /// <summary>Local clock (tests replace it).</summary>
     public Func<DateTime> Now { get; set; } = () => DateTime.Now;
     public CommandHistory? History { get; set; }
@@ -131,7 +143,111 @@ public sealed class ConsoleHost : IAsyncDisposable
     private void PublishMode() => Publish("mode", new JsonObject
     {
         ["readOnly"] = _readOnly, ["changeWindowOpen"] = ChangeWindowOpen, ["changeWindow"] = ChangeWindowText,
+        ["ticket"] = _ticket, ["ticketRequired"] = _cfg.Operations.ChangeTicket.Required, ["ticketLabel"] = _cfg.Operations.ChangeTicket.Label,
+        ["requirePlan"] = _cfg.Operations.RequirePlan,
     });
+
+    /// <summary>Sets (or clears, with an empty value) the session's change request number.</summary>
+    public string? SetTicket(string? input)
+    {
+        if (string.IsNullOrWhiteSpace(input))
+        {
+            _ticket = null;
+            _audit?.Write("change_ticket", ("ticket", null));
+        }
+        else
+        {
+            var (t, err) = ChangeControl.CheckTicket(input, _cfg.Operations.ChangeTicket);
+            if (err != null) return err;
+            _ticket = t;
+            _audit?.Write("change_ticket", ("ticket", t));
+        }
+        PublishMode();
+        return null;
+    }
+
+    /// <summary>Asks for a change plan: a read-only run whose summary is the plan, shown to the operator.</summary>
+    public string? RequestPlan(string goal)
+    {
+        goal = goal.Trim();
+        if (goal.Length == 0) return "계획할 작업을 입력하세요";
+        lock (_cmdLock)
+        {
+            lock (_lock) if (_goalRunning) return "실행 중인 명령이 끝난 뒤에 계획을 요청하세요";
+            _pendingPlan = null;
+            _planGoal = goal;
+            _goalKind = GoalKind.Planning;
+            _audit?.Write("plan_request", ("goal", goal), ("ticket", _ticket));
+            Publish("plan", new JsonObject { ["state"] = "writing", ["goal"] = goal });
+            var err = SayLocked(ChangeControl.PlanRequest(goal), shown: "[계획] " + goal);
+            if (err != null) _goalKind = GoalKind.Normal;
+            return err;
+        }
+    }
+
+    /// <summary>Approves the pending plan and runs it. Change rules apply here already, so an approval that the
+    /// gate would refuse later is refused now.</summary>
+    public string? ApprovePlan(string id, string? reason)
+    {
+        reason = reason?.Trim();
+        lock (_cmdLock)
+        {
+            if (_pendingPlan is not { } plan || plan.Id != id) return "승인할 계획이 없습니다 (이미 처리되었거나 새 계획이 작성되었습니다)";
+            lock (_lock) if (_goalRunning) return "실행 중인 명령이 끝난 뒤에 승인하세요";
+            if (_readOnly) return "읽기 전용 모드입니다: 변경하려면 모드를 끄세요";
+            if (!ChangeWindowOpen) return $"변경 허용 시간({ChangeWindowText})이 아닙니다";
+            if (_cfg.Operations.ChangeTicket.Required && _ticket == null) return $"{_cfg.Operations.ChangeTicket.Label}를 먼저 입력하세요";
+            if (_cfg.Operations.RequireApprovalReason && string.IsNullOrEmpty(reason)) return "승인 사유를 입력하세요";
+            _pendingPlan = null;
+            _audit?.Write("plan_approved", ("planId", plan.Id), ("planSha256", plan.Sha256), ("ticket", _ticket), ("reason", reason),
+                ("operator", Environment.UserDomainName + "\\" + Environment.UserName));
+            _runningPlan = plan;
+            _goalKind = GoalKind.ExecutingPlan;
+            Publish("plan", new JsonObject { ["state"] = "running", ["id"] = plan.Id });
+            var err = SayLocked(ChangeControl.ExecuteApproved(plan, _ticket), shown: $"[계획 실행 {plan.Id}] {plan.Goal}");
+            if (err != null) { _goalKind = GoalKind.Normal; _runningPlan = null; }
+            return err;
+        }
+    }
+
+    /// <summary>Rejects the pending plan; with a note, asks for a revised plan.</summary>
+    public string? RejectPlan(string id, string? note)
+    {
+        note = note?.Trim();
+        if (_pendingPlan is not { } plan || plan.Id != id) return "반려할 계획이 없습니다";
+        _pendingPlan = null;
+        _audit?.Write("plan_rejected", ("planId", plan.Id), ("planSha256", plan.Sha256), ("note", note));
+        Publish("plan", new JsonObject { ["state"] = "closed", ["id"] = plan.Id });
+        return string.IsNullOrEmpty(note) ? null : RequestPlan(plan.Goal + "\n수정 요청: " + note);
+    }
+
+    private void EndPlanGoal(bool ok, string summary)
+    {
+        var kind = _goalKind;
+        _goalKind = GoalKind.Normal;
+        if (kind == GoalKind.Planning && _planGoal is { } goal)
+        {
+            var problem = ChangeControl.PlanProblem(ok, summary);
+            var plan = ChangeControl.MakePlan(Interlocked.Increment(ref _planSeq), goal, summary, DateTimeOffset.Now);
+            if (problem == null) _pendingPlan = plan;
+            _audit?.Write("plan", ("planId", plan.Id), ("planSha256", plan.Sha256), ("goal", goal), ("steps", plan.Steps),
+                ("text", plan.Text), ("problem", problem), ("ticket", _ticket), ("shot", Shot("plan", plan.Id)));
+            Publish("plan", new JsonObject
+            {
+                ["state"] = problem == null ? "ready" : "failed", ["id"] = plan.Id, ["goal"] = goal, ["text"] = Redact(plan.Text),
+                ["steps"] = plan.Steps, ["sha256"] = plan.Sha256, ["problem"] = problem,
+                ["needReason"] = _cfg.Operations.RequireApprovalReason, ["ticket"] = _ticket,
+                ["ticketRequired"] = _cfg.Operations.ChangeTicket.Required, ["ticketLabel"] = _cfg.Operations.ChangeTicket.Label,
+            });
+            OnAttention?.Invoke();
+        }
+        else if (kind == GoalKind.ExecutingPlan && _runningPlan is { } run)
+        {
+            _audit?.Write("plan_executed", ("planId", run.Id), ("planSha256", run.Sha256), ("ok", ok), ("summary", summary), ("ticket", _ticket));
+            Publish("plan", new JsonObject { ["state"] = "done", ["id"] = run.Id, ["ok"] = ok });
+            _runningPlan = null;
+        }
+    }
 
     /// <summary>Rules every action passes besides the core's gate: read-only mode types only into search/filter
     /// fields, and nothing runs after the watchdog stopped the goal.</summary>
@@ -141,8 +257,9 @@ public sealed class ConsoleHost : IAsyncDisposable
         var max = _cfg.Operations.MaxActionsPerGoal;
         if (!_watchdogFired && _goalRunning && max > 0 && _goalActions >= max) FireWatchdog($"동작 {max}회 도달");
         if (_watchdogFired) reason = "stopped by the watchdog (time or action limit for this goal)";
-        else if (_readOnly && a.Kind == "type" && !OpsPolicy.IsSearchField(target))
-            reason = "read-only mode: typing is only allowed into search or filter fields";
+        else if (EffectiveReadOnly && a.Kind == "type" && !OpsPolicy.IsSearchField(target))
+            reason = _goalKind == GoalKind.Planning ? "plan mode: inspect only; write the plan in the summary"
+                : "read-only mode: typing is only allowed into search or filter fields";
         if (reason != null)
         {
             _audit?.Write("policy_denied", ("action", a.Describe(_cfg.Audit.LogTypedText)), ("target", Target(target)), ("reason", reason));
@@ -345,20 +462,29 @@ public sealed class ConsoleHost : IAsyncDisposable
 
     public string? Say(string text)
     {
-        lock (_cmdLock) return SayLocked(text);
+        lock (_cmdLock)
+        {
+            // A plain command is never a plan run: plans start only through RequestPlan / ApprovePlan.
+            if (_goalKind != GoalKind.Normal && !_goalRunning) _goalKind = GoalKind.Normal;
+            return SayLocked(text);
+        }
     }
 
-    private string? SayLocked(string text)
+    /// <param name="shown">What the HUD, history and audit show instead of the full text sent to the agent
+    /// (plan prompts carry long instructions); the full text is audited as <c>sent</c>.</param>
+    private string? SayLocked(string text, string? shown = null)
     {
         text = text.Trim();
         if (text.Length == 0) return "명령이 비어 있습니다";
-        if (text.Length > 4000) return "명령이 너무 깁니다 (4000자 이하)";
+        if (text.Length > 12000 || (shown == null && text.Length > 4000)) return "명령이 너무 깁니다 (4000자 이하)";
         if (_session is not { IsRunning: true }) return "에이전트가 실행 중이 아닙니다";
         CancelAllPending(); // a new command supersedes open supervised approvals
-        var shot = Shot("command", text);
-        _audit?.Write("command", ("text", text), ("readOnly", _readOnly), ("shot", shot));
-        Publish("said", new JsonObject { ["text"] = text, ["shot"] = shot, ["readOnly"] = _readOnly });
-        History?.Add(text);
+        var label = shown ?? text;
+        var shot = Shot("command", label);
+        _audit?.Write("command", ("text", label), ("sent", shown != null ? text : null), ("readOnly", EffectiveReadOnly), ("ticket", _ticket),
+            ("planId", _goalKind == GoalKind.ExecutingPlan ? _runningPlan?.Id : null), ("shot", shot));
+        Publish("said", new JsonObject { ["text"] = label, ["shot"] = shot, ["readOnly"] = EffectiveReadOnly });
+        if (shown == null) History?.Add(text);
         lock (_lock)
         {
             _goalRunning = true;
@@ -367,7 +493,7 @@ public sealed class ConsoleHost : IAsyncDisposable
             _watchdogFired = false;
         }
         // The host enforces read-only mode anyway; telling the model avoids pointless attempts.
-        var spoken = _readOnly ? "[읽기 전용 모드: 화면을 조회만 하고 어떤 것도 입력·저장·변경하지 마세요] " + text : text;
+        var spoken = _readOnly && _goalKind == GoalKind.Normal ? "[읽기 전용 모드: 화면을 조회만 하고 어떤 것도 입력·저장·변경하지 마세요] " + text : text;
         try { _session.Say(spoken, true); }
         catch (Exception ex) { _goalRunning = false; return "전송 실패: " + ex.Message; }
         return null;
@@ -392,6 +518,7 @@ public sealed class ConsoleHost : IAsyncDisposable
     public void Reset()
     {
         CancelAllPending();
+        _pendingPlan = null;
         try { _session?.Reset(); } catch (Exception) { }
         _audit?.Write("reset");
         Publish("reset", new JsonObject());
@@ -450,7 +577,8 @@ public sealed class ConsoleHost : IAsyncDisposable
         }
         if (!_pending.TryRemove(id, out _)) return "이미 닫힌 확인 요청입니다";
         _audit?.Write("approval", ("id", id), ("approved", approved), ("reason", reason), ("approver2", approver),
-            ("approver2Verified", verified), ("approver2Sid", approverSid), ("fourEyes", p.FourEyes));
+            ("approver2Verified", verified), ("approver2Sid", approverSid), ("fourEyes", p.FourEyes), ("ticket", _ticket),
+            ("planId", p.Payload["planId"]?.GetValue<string>()));
         p.Tcs.TrySetResult(approved);
         return null;
     }
@@ -509,8 +637,13 @@ public sealed class ConsoleHost : IAsyncDisposable
         payload["shot"] = shot;
         _audit?.Write("confirm_request", ("id", id), ("action", action.Describe(_cfg.Audit.LogTypedText)), ("target", Target(target)), ("reason", reason), ("shot", shot));
         // Host rules answer before the operator is asked: no changes in read-only mode or outside a change window.
-        string? deny = _readOnly ? "읽기 전용 모드에서는 변경 동작을 실행하지 않습니다"
-            : !ChangeWindowOpen ? $"변경 허용 시간({ChangeWindowText})이 아닙니다" : null;
+        var ops = _cfg.Operations;
+        string? deny = _goalKind == GoalKind.Planning ? "계획 모드에서는 변경 동작을 실행하지 않습니다 (계획만 작성)"
+            : _readOnly ? "읽기 전용 모드에서는 변경 동작을 실행하지 않습니다"
+            : !ChangeWindowOpen ? $"변경 허용 시간({ChangeWindowText})이 아닙니다"
+            : ops.ChangeTicket.Required && _ticket == null ? $"{ops.ChangeTicket.Label}가 없습니다 (HUD에서 입력)"
+            : ops.RequirePlan && _goalKind != GoalKind.ExecutingPlan ? "승인된 변경 계획 없이 변경할 수 없습니다 (📋 계획으로 요청하세요)"
+            : null;
         if (deny != null)
         {
             _audit?.Write("policy_denied", ("id", id), ("action", action.Describe(_cfg.Audit.LogTypedText)), ("reason", deny));
@@ -522,6 +655,8 @@ public sealed class ConsoleHost : IAsyncDisposable
         payload["needReason"] = _cfg.Operations.RequireApprovalReason;
         payload["operator"] = Environment.UserName;
         payload["approverAuth"] = ApproverVerifiedByWindows ? "windows" : "id";
+        payload["ticket"] = _ticket;
+        payload["planId"] = _goalKind == GoalKind.ExecutingPlan ? _runningPlan?.Id : null;
         return AskAsync(id, "gate", payload, ct, fourEyes);
     }
 
@@ -612,6 +747,7 @@ public sealed class ConsoleHost : IAsyncDisposable
                 var shot = Shot("result", f.Summary);
                 Publish("finished", new JsonObject { ["summary"] = f.Summary, ["steps"] = f.Steps, ["ok"] = f.Ok, ["shot"] = shot });
                 _audit?.Write("goal_end", ("ok", f.Ok), ("steps", f.Steps), ("summary", f.Summary), ("shot", shot));
+                EndPlanGoal(f.Ok, f.Summary);
                 _ = WriteTimelineFileAsync();
                 bool watchdog;
                 lock (_lock) { _goalRunning = false; _goalStart = null; watchdog = _watchdogFired; }
@@ -632,6 +768,7 @@ public sealed class ConsoleHost : IAsyncDisposable
             {
                 AgentState = "exited";
                 CancelAllPending();
+                if (_goalKind != GoalKind.Normal) EndPlanGoal(false, "에이전트가 종료되었습니다");
                 lock (_lock) { _goalRunning = false; _queuePaused = _queue.Count > 0; }
                 _audit?.Write("agent_exit");
                 // Restart automatically (2 s, 5 s, 15 s), at most 3 times in 5 minutes: a crash must not leave the
@@ -661,9 +798,9 @@ public sealed class ConsoleHost : IAsyncDisposable
     /// <summary>The session's timeline page (images linked by <paramref name="imageUrl"/>), or null without recording.</summary>
     public async Task<string?> TimelineHtmlAsync(Func<string, string> imageUrl)
     {
-        if (_audit?.CurrentFile is not { } file || Recorder is not { } rec) return null;
+        if (_audit == null || Recorder is not { } rec) return null;
         await rec.FlushAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
-        return TimelineReport.Html(TimelineReport.Read(file, _audit.SessionId), _audit.SessionId, imageUrl);
+        return TimelineReport.Html(TimelineReport.ReadSession(_audit.Directory, _audit.SessionId), _audit.SessionId, imageUrl);
     }
 
     /// <summary>Keeps <c>timeline.html</c> next to the pictures (relative links) for auditors and offline viewing.</summary>
@@ -680,13 +817,31 @@ public sealed class ConsoleHost : IAsyncDisposable
     /// <summary>The session's inspection report (Markdown); also kept as report.md next to the screenshots.</summary>
     public async Task<string?> ReportMarkdownAsync()
     {
-        if (_audit?.CurrentFile is not { } file) return null;
+        if (_audit == null) return null;
         if (Recorder != null) await Recorder.FlushAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
-        var md = SessionReport.Markdown(TimelineReport.Read(file, _audit.SessionId), _audit.SessionId,
+        var md = SessionReport.Markdown(TimelineReport.ReadSession(_audit.Directory, _audit.SessionId), _audit.SessionId,
             Environment.UserDomainName + "\\" + Environment.UserName, Environment.MachineName);
         if (Recorder != null)
             try { await File.WriteAllTextAsync(Path.Combine(Recorder.SessionDir, "report.md"), md).ConfigureAwait(false); } catch (IOException) { }
         return md;
+    }
+
+    /// <summary>Builds the session's evidence package (증적 패키지) under <c>audit/evidence/</c>.</summary>
+    public async Task<Evidence.Result> BuildEvidenceAsync()
+    {
+        if (_audit == null) throw new InvalidOperationException("감사 로그가 없어 증적 패키지를 만들 수 없습니다");
+        var md = await ReportMarkdownAsync().ConfigureAwait(false) ?? "";
+        var timeline = await TimelineHtmlAsync(n => n).ConfigureAwait(false);
+        var name = $"evidence-{DateTime.Now:yyyyMMdd-HHmmss}-{_audit.SessionId}{(_ticket != null ? "-" + _ticket : "")}.zip";
+        var path = Path.Combine(_audit.Directory, "evidence", name);
+        var info = new Dictionary<string, string?>
+        {
+            ["user"] = Environment.UserDomainName + "\\" + Environment.UserName, ["host"] = Environment.MachineName,
+            ["console"] = typeof(ConsoleHost).Assembly.GetName().Version?.ToString(), ["ticket"] = _ticket,
+        };
+        var r = await Task.Run(() => Evidence.Build(_audit.Directory, _audit.SessionId, Recorder?.SessionDir, md, timeline, path, info)).ConfigureAwait(false);
+        _audit.Write("evidence", ("file", path), ("manifestSha256", r.ManifestSha256), ("auditLines", r.AuditLines), ("shots", r.Shots), ("ticket", _ticket));
+        return r;
     }
 
     public static string HostOf(string url) => Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Authority : url;

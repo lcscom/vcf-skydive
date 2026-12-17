@@ -52,6 +52,18 @@ Windows 호스트(UI Automation·SendInput)와 금융권 내부망에 맞춘 정
   보라색 **에이전트 커서**(클릭 통과·항상 위·화면 캡처 제외)가 클릭·스크롤 지점으로 미끄러져 가서 어디를 누르는지 보여 줍니다.
   마우스를 **움직이기만 하는 것은 개입이 아닙니다**(클릭·휠·키는 여전히 즉시 정지). `ui.systemCursor: true`면 예전 방식
   (커서를 실제로 옮기고, 12 px 넘게 움직이면 정지)으로 돌아갑니다.
+- **변경관리 체계 (v0.8)**
+  - **변경 계획 승인**: 📋 **계획**(`Ctrl+Shift+Enter`)을 누르면 에이전트가 **읽기 전용으로** 화면을 조회해 현재 상태·번호 붙은 단계
+    (콘솔 > 메뉴 경로·입력값)·검증·되돌리기·영향을 계획으로 씁니다. 운영자가 검토해 **승인**(사유 필수)하면 그 계획만 실행하고,
+    **수정 요청**을 적으면 고친 계획을 다시 받습니다. 계획 본문의 SHA-256, 승인자·사유·실행 결과가 감사 로그와 결과서 **2.1 변경 계획**에 남습니다.
+    `operations.requirePlan: true`면 승인된 계획 실행 중이 아닐 때 변경 승인 요청을 모두 자동 거부합니다.
+  - **변경요청(CR) 번호**: HUD 상단에 ITSM 변경요청 번호를 넣습니다(형식은 `operations.changeTicket.pattern` 정규식, 예: ServiceNow `^CHG\d{7}$`).
+    `changeTicket.required: true`면 번호 없이는 변경 승인·계획 승인이 거부됩니다. 번호는 명령·승인·계획 기록과 결과서·SIEM 전송에 함께 남습니다.
+  - **증적 패키지**: ⚙ → **증적 패키지 만들기**가 결과서·이 세션의 감사 기록(행마다 SHA-256, seq 연속)·스크린샷·타임라인·manifest를
+    zip 하나로 묶습니다(`%ProgramData%\SkydiveVCF\audit\evidence`). 감사 대응 시 `SkydiveVcf.exe --verify-evidence <zip>`이
+    파일 해시, 감사 행 해시, 빠진 기록(seq 공백), 스크린샷 해시를 오프라인으로 검증합니다. manifest의 마지막 해시는 PC의 감사 로그 체인에서 찾을 수 있습니다.
+  - 다듬기: 고해상도(150 % 등) 화면에서 에이전트 커서 크기 보정, 구형 Windows에서 화면 감시가 에이전트 커서를 화면 변화로 보지 않음,
+    설정 파일 권한 점검이 상속된 일반 권한(GENERIC_WRITE 등)을 실제 파일 권한으로 해석하고 "수정·쓰기"처럼 읽기 쉽게 표시.
 - **음성(선택)**: 사내 Whisper 호환 엔드포인트(`/audio/transcriptions`)를 지정하면 🎤 버튼이 생깁니다.
   녹음을 시작하는 순간 에이전트가 화면을 미리 읽어 둡니다(warm-up).
 
@@ -116,7 +128,7 @@ Windows 단축키 허용목록·민감 앱 목록, `alt+left`/`f5` 화면 전환
 ```powershell
 cd open-skydive\windows
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
-# → windows\dist\SkydiveVCF-0.7.0-win-x64.zip (+ SHA256)
+# → windows\dist\SkydiveVCF-0.8.0-win-x64.zip (+ SHA256)
 ```
 
 - 테스트(코어 + C# 단위 + 실제 코어·mock LLM 통합)를 먼저 돌리고, 콘솔을 self-contained 단일 파일로 게시합니다.
@@ -144,7 +156,7 @@ zip과 SHA256 값을 반출·반입 절차에 따라 내부망으로 옮깁니�
 ## 설치 (내부망 PC, 관리자 PowerShell)
 
 ```powershell
-Expand-Archive SkydiveVCF-0.7.0-win-x64.zip C:\Temp\SkydiveVCF
+Expand-Archive SkydiveVCF-0.8.0-win-x64.zip C:\Temp\SkydiveVCF
 cd C:\Temp\SkydiveVCF
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 notepad $env:ProgramData\SkydiveVCF\console.json      # llm.baseUrl, allowedHosts, endpoints 수정
@@ -187,6 +199,8 @@ notepad $env:ProgramData\SkydiveVCF\console.json      # llm.baseUrl, allowedHost
 | `audit.redactPatterns` | `[]`(기본 규칙 사용) | 마스킹 정규식 |
 | `ui.hotkey` | `ctrl+alt+space` | HUD 호출 |
 | `ui.confirmEveryAction` | `false` | 감독 모드 |
+| `operations.requirePlan` | `false` | 승인된 변경 계획 실행 중에만 변경 허용 |
+| `operations.changeTicket.required` / `pattern` / `label` | `false` / `^[A-Za-z]{2,8}-?\d{3,12}$` / `변경요청 번호` | 변경요청 번호 필수 여부·형식·표시 이름 |
 | `ui.systemCursor` | `false` | `false`: 에이전트 커서(사용자 마우스 유지), `true`: 시스템 커서를 직접 이동 |
 | `ui.maxElements` | `250` | 관측당 요소 수 상한(페이지 내용 우선) |
 | `stt.baseUrl` | `""` | 음성 인식 엔드포인트. 비우면 음성 끔 |
@@ -204,7 +218,7 @@ PAIS 예시: PAIS에 띄운 모델의 OpenAI 호환 URL을 `llm.baseUrl`에, 모
    감사용 사본은 `%ProgramData%\SkydiveVCF\audit\shots\<날짜>\<세션>\timeline.html`에 남습니다.
 5. 멈추려면 아무 곳이나 클릭하거나 키를 누르거나 **정지**(`Esc`). 마우스를 움직이기만 해서는 멈추지 않습니다. 이어서 말하면 같은 맥락에서 계속합니다. **새 대화**는 맥락을 지웁니다.
 
-명령행: `SkydiveVcf.exe --check-config`, `--verify-audit <파일>`, `--config <경로>`, `--no-hud`, `--sim`.
+명령행: `SkydiveVcf.exe --check-config`, `--verify-audit <파일>`, `--verify-evidence <zip>`, `--config <경로>`, `--no-hud`, `--sim`.
 
 ## 개발과 테스트 (Windows 없이)
 

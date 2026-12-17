@@ -145,6 +145,21 @@ public sealed class ConsoleConfig
         public int MaxActionsPerGoal { get; set; } = 80;
         /// <summary>Run queued commands one after another; stop the queue when one does not finish successfully.</summary>
         public bool StopQueueOnFailure { get; set; } = true;
+        /// <summary>Changes only through an approved plan: a change command first produces a read-only plan,
+        /// the operator approves it, and only that run may pass the change gate.</summary>
+        public bool RequirePlan { get; set; }
+        /// <summary>Change request (ITSM ticket) the work belongs to.</summary>
+        public ChangeTicketSection ChangeTicket { get; set; } = new();
+    }
+
+    public sealed class ChangeTicketSection
+    {
+        /// <summary>No change may be approved (gate or plan) without a ticket number set for the session.</summary>
+        public bool Required { get; set; }
+        /// <summary>Format of the ticket number (regular expression), e.g. ^CHG\d{7}$ for ServiceNow.</summary>
+        public string Pattern { get; set; } = @"^[A-Za-z]{2,8}-?\d{3,12}$";
+        /// <summary>What the HUD calls it.</summary>
+        public string Label { get; set; } = "변경요청 번호";
     }
 
     /// <summary>Screenshot trail: a picture of every step, linked from the audit log in timeline order.</summary>
@@ -278,6 +293,10 @@ public sealed class ConsoleConfig
         if (!string.IsNullOrEmpty(Audit.Syslog) && !SyslogForwarder.TryParse(Audit.Syslog, out _, out _, out _))
             errors.Add("audit.syslog must be udp://host:port or tcp://host:port");
         if (Operations.ApproverAuth is not ("windows" or "id")) errors.Add("operations.approverAuth must be windows or id");
+        try { _ = new System.Text.RegularExpressions.Regex(Operations.ChangeTicket.Pattern); }
+        catch (ArgumentException) { errors.Add("operations.changeTicket.pattern is not a valid regular expression"); }
+        if (Operations.RequirePlan && Operations.ReadOnlyDefault == false && Operations.ChangeWindows.Count == 0)
+            warnings.Add("operations.requirePlan이 켜져 있지만 operations.changeWindows가 비어 있어 계획을 언제든 승인할 수 있습니다");
         if (Recording.Scope is not ("window" or "screen")) errors.Add("recording.scope must be window or screen");
         if (Recording.Quality is < 20 or > 95) warnings.Add("recording.quality outside 20..95");
         if (Runbooks.GroupBy(r => r.Name).Any(g => g.Count() > 1)) warnings.Add("runbooks have duplicate names");

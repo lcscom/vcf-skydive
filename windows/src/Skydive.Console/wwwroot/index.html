@@ -35,6 +35,13 @@
     <span class="shield" id="shield" title="허용 목록 검사"></span>
   </div>
 
+  <div class="cr" id="cr">
+    <span class="cr-label" id="cr-label">변경요청 번호</span>
+    <input id="cr-input" placeholder="예) CHG0012345" autocomplete="off" spellcheck="false" aria-label="변경요청 번호">
+    <button class="link-btn" id="cr-set">적용</button>
+    <span class="cr-flags" id="cr-flags"></span>
+  </div>
+
   <div class="banner hidden" id="banner"></div>
 
   <nav class="consoles" id="consoles" aria-label="콘솔 바로 열기"></nav>
@@ -64,6 +71,27 @@
     </div>
   </section>
 
+  <section class="plan hidden" id="plan" role="dialog" aria-labelledby="plan-title">
+    <div class="plan-head">
+      <span class="plan-icon">📋</span>
+      <span id="plan-title">변경 계획</span>
+      <span class="plan-id" id="plan-id"></span>
+    </div>
+    <div class="plan-goal" id="plan-goal"></div>
+    <pre class="plan-text" id="plan-text"></pre>
+    <div class="plan-meta" id="plan-meta"></div>
+    <div class="plan-extra" id="plan-extra">
+      <label id="plan-reason-wrap"><span>승인 사유 <span class="req">*</span></span><input id="plan-reason" placeholder="예) CAB 승인 완료, 야간 작업" autocomplete="off"></label>
+      <label><span>수정 요청 (반려 시)</span><input id="plan-note" placeholder="예) 3단계 전에 백업 확인 단계를 넣어 주세요" autocomplete="off"></label>
+      <div class="confirm-err" id="plan-err"></div>
+    </div>
+    <div class="confirm-actions">
+      <button class="btn deny" id="btn-plan-reject">반려</button>
+      <button class="btn" id="btn-plan-revise">수정 요청</button>
+      <button class="btn approve" id="btn-plan-approve">승인하고 실행</button>
+    </div>
+  </section>
+
   <footer class="composer">
     <div class="queue hidden" id="queue">
       <div class="queue-head"><span id="queue-title">대기 중인 명령</span><span><button class="link-btn" id="btn-queue-resume">재개</button><button class="link-btn" id="btn-queue-clear">비우기</button></span></div>
@@ -88,6 +116,7 @@
       <span class="metrics" id="metrics"></span>
       <button class="btn stop" id="btn-stop" disabled>정지</button>
       <button class="btn" id="btn-queue" title="실행 중인 작업이 끝난 뒤 순서대로 실행 (Ctrl+Enter)">큐에 추가</button>
+      <button class="btn" id="btn-plan" title="화면을 조회만 해서 변경 계획을 작성 → 검토·승인 후 그대로 실행 (Ctrl+Shift+Enter)">📋 계획</button>
       <button class="btn run" id="btn-run">실행 <kbd>Enter</kbd></button>
     </div>
     <div class="status-line" id="status-line"></div>
@@ -123,6 +152,11 @@
         <h3>보고서</h3>
         <p class="muted">이 세션의 명령·결과·동작·승인·스크린샷 목록을 Markdown 보고서로 만듭니다 (변경 기록·인수인계용).</p>
         <div class="row-btns"><a class="btn" id="btn-report-dl" download>보고서 내려받기 (.md)</a><button class="btn" id="btn-report-open">폴더에서 열기</button><button class="btn" id="btn-timeline-open">타임라인 열기</button></div>
+      </section>
+      <section>
+        <h3>증적 패키지</h3>
+        <p class="muted">결과서·감사 기록(해시 포함)·스크린샷·타임라인을 zip 하나로 묶습니다. 감사 대응 시 <code>SkydiveVcf.exe --verify-evidence &lt;zip&gt;</code>으로 위·변조 여부를 오프라인 검증합니다.</p>
+        <div class="row-btns"><button class="btn" id="btn-evidence">증적 패키지 만들기</button></div>
       </section>
       <section>
         <button class="btn" id="btn-restart">에이전트 재시작</button>

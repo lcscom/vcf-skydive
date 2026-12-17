@@ -158,6 +158,8 @@ public static class SessionReport
         sb.AppendLine($"| 동작 / 승인 / 정책 거부 | {entries.Count(e => e.Type == "action")}회 / {approvals.Count(a => a.Ok == true)}건 승인 · {approvals.Count(a => a.Ok == false)}건 거부 / {refusals.Count}건 |");
         sb.AppendLine($"| 스크린샷 | {entries.Count(e => e.Shot != null)}장 (해시 감사 로그 기록) |");
         if (entries.Any(e => e.Type == "command" && e.Field("readOnly") == "true")) sb.AppendLine("| 모드 | 읽기 전용 명령 포함 |");
+        var tickets = entries.Select(e => e.Field("ticket")).Where(t => !string.IsNullOrEmpty(t)).Distinct().ToList();
+        sb.AppendLine($"| 변경요청 번호 | {(tickets.Count > 0 ? string.Join(", ", tickets) : "없음")} |");
 
         sb.AppendLine().AppendLine("## 2. 명령별 결과").AppendLine();
         sb.AppendLine("| # | 시각 | 명령 | 결과 | 검증 | 소요 | 동작 |").AppendLine("|---|---|---|---|---|---|---|");
@@ -170,7 +172,37 @@ public static class SessionReport
             var vi = summary.IndexOf("검증:", StringComparison.Ordinal);
             var verify = vi >= 0 ? summary[(vi + 3)..].Trim() : (end?.Ok == true && g.Any(e => e.Type == "approval" && e.Ok == true) ? "⚠️ 검증 기록 없음" : "-");
             var res = end == null ? "진행 중/중단" : (end.Ok == true ? "✅ " : "⚠️ ") + (vi >= 0 ? summary[..vi].Trim() : summary);
+            if (g.FirstOrDefault(e => e.Type == "plan") is { } planned)
+            {
+                // A plan run changes nothing; its text is in 2.1, so the row only names it.
+                res = planned.Field("problem") is { } prob ? "⚠️ 계획 작성 실패: " + prob : $"📋 계획 {planned.Field("planId")} 작성 ({planned.Field("steps")}단계, 2.1 참조)";
+                verify = "-";
+            }
             sb.AppendLine($"| {i + 1} | {g[0].At:HH:mm:ss} | {Cell(g[0].Text)} | {Cell(res)} | {Cell(verify)} | {dur} | {g.Count(e => e.Type == "action")} |");
+        }
+
+        var plans = entries.Where(e => e.Type == "plan").ToList();
+        if (plans.Count > 0)
+        {
+            sb.AppendLine().AppendLine("## 2.1 변경 계획").AppendLine();
+            sb.AppendLine("| 계획 | 작성 | 작업 | 단계 | 결정 | 실행 결과 | 계획 SHA-256 |").AppendLine("|---|---|---|---|---|---|---|");
+            foreach (var p in plans)
+            {
+                var id = p.Field("planId");
+                var ap = entries.LastOrDefault(e => e.Type == "plan_approved" && e.Field("planId") == id);
+                var rj = entries.LastOrDefault(e => e.Type == "plan_rejected" && e.Field("planId") == id);
+                var ex = entries.LastOrDefault(e => e.Type == "plan_executed" && e.Field("planId") == id);
+                var decision = p.Field("problem") is { } prob ? "작성 실패: " + prob
+                    : ap != null ? $"승인 {ap.At:HH:mm:ss}{(ap.Field("reason") is { } why ? " · " + why : "")}"
+                    : rj != null ? "반려" + (rj.Field("note") is { } note ? " · " + note : "") : "결정 없음";
+                var result = ex == null ? "-" : (ex.Field("ok") == "true" ? "✅ " : "⚠️ ") + ex.Field("summary");
+                sb.AppendLine($"| {id} | {p.At:HH:mm:ss} | {Cell(p.Field("goal"))} | {p.Field("steps")} | {Cell(decision)} | {Cell(result)} | `{p.Field("planSha256")?[..16]}…` |");
+            }
+            foreach (var p in plans.Where(p => entries.Any(e => e.Type == "plan_approved" && e.Field("planId") == p.Field("planId"))))
+            {
+                sb.AppendLine().AppendLine($"**승인된 계획 {p.Field("planId")}**").AppendLine();
+                foreach (var line in (p.Field("text") ?? "").Split('\n')) sb.AppendLine("> " + line.TrimEnd());
+            }
         }
 
         sb.AppendLine().AppendLine("## 3. 승인 내역").AppendLine();

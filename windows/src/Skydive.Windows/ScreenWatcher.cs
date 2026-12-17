@@ -23,6 +23,8 @@ public sealed class ScreenWatcher : IDisposable
 
     /// <summary>Screen rectangle to ignore (the HUD); polled every frame.</summary>
     public Func<RECT?> Exclude { get; set; } = () => null;
+    /// <summary>A second area to ignore: the agent cursor where capture cannot leave it out by itself.</summary>
+    public Func<RECT?> ExcludeAlso { get; set; } = () => null;
 
     public bool IsRunning => _thread is { IsAlive: true };
     public long Frames => Interlocked.Read(ref _frames);
@@ -94,8 +96,9 @@ public sealed class ScreenWatcher : IDisposable
                         }
                     }
                     double scale = (double)sw / FrameWidth;
-                    if (Exclude() is { } r)
+                    foreach (var ex in new[] { Exclude(), ExcludeAlso() })
                     {
+                        if (ex is not { } r) continue;
                         int x0 = Math.Max(0, (int)(r.Left / scale)), x1 = Math.Min(FrameWidth, (int)Math.Ceiling(r.Right / scale));
                         int y0 = Math.Max(0, (int)(r.Top / scale)), y1 = Math.Min(fh, (int)Math.Ceiling(r.Bottom / scale));
                         for (int y = y0; y < y1; y++) Array.Clear(luma, y * FrameWidth + x0, Math.Max(0, x1 - x0));

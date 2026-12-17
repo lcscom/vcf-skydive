@@ -21,6 +21,7 @@ using Skydive.Policy;
 //   SkydiveVcf.exe --port <n>          fixed loopback port for the HUD
 //   SkydiveVcf.exe --verify-audit <f>  check an audit file's hash chain and exit (0 = intact)
 //   SkydiveVcf.exe --check-config      validate the config (and LLM DNS) and exit
+//   SkydiveVcf.exe --verify-evidence <zip>  check an evidence package offline and exit (0 = intact)
 
 var argv = args.ToList();
 string? Arg(string name) { int i = argv.IndexOf(name); return i >= 0 && i + 1 < argv.Count ? argv[i + 1] : null; }
@@ -47,6 +48,23 @@ if (Arg("--verify-audit") is { } auditPath)
     var (ok, lines, problem) = AuditLog.Verify(auditPath);
     Console.WriteLine(ok ? $"OK: {lines} lines, hash chain intact" : $"FAILED after {lines} lines: {problem}");
     return ok ? 0 : 1;
+}
+
+if (Arg("--verify-evidence") is { } evidencePath)
+{
+    try
+    {
+        var chk = Evidence.Verify(evidencePath);
+        foreach (var f in chk.Facts) Console.WriteLine("  " + f);
+        foreach (var prob in chk.Problems) Console.WriteLine("FAILED  " + prob);
+        Console.WriteLine(chk.Ok ? "OK: evidence package intact" : $"FAILED: {chk.Problems.Count} problem(s)");
+        return chk.Ok ? 0 : 1;
+    }
+    catch (Exception ex) when (ex is IOException or InvalidDataException or System.Text.Json.JsonException or NullReferenceException or InvalidOperationException)
+    {
+        Console.WriteLine("FAILED: not a readable evidence package: " + ex.Message);
+        return 1;
+    }
 }
 
 if (Flag("--selftest"))
@@ -262,6 +280,11 @@ void ConfigureApp(WebApplication app)
         readOnly = host.ReadOnly,
         changeWindowOpen = host.ChangeWindowOpen,
         changeWindow = host.ChangeWindowText,
+        ticket = host.Ticket,
+        ticketRequired = cfg.Operations.ChangeTicket.Required,
+        ticketLabel = cfg.Operations.ChangeTicket.Label,
+        requirePlan = cfg.Operations.RequirePlan,
+        pendingPlan = host.PendingPlan is { } pp ? new { pp.Id, pp.Goal, text = host.Redact(pp.Text), pp.Steps, pp.Sha256 } : null,
         requireReason = cfg.Operations.RequireApprovalReason,
         approverAuth = host.ApproverVerifiedByWindows ? "windows" : "id",
         approverGroup = cfg.Operations.ApproverGroup,
@@ -370,6 +393,41 @@ void ConfigureApp(WebApplication app)
         var file = Path.Combine(rec.SessionDir, "report.md");
         try { platform.OpenFile(file); } catch (Exception ex) { return Results.BadRequest(new { error = ex.Message }); }
         return Results.Json(new { file });
+    });
+    app.MapPost("/api/ticket", async (HttpRequest r) =>
+    {
+        var err = host.SetTicket((await Body(r))["ticket"]?.GetValue<string>());
+        return err == null ? Results.Json(new { ticket = host.Ticket }) : Results.BadRequest(new { error = err });
+    });
+    app.MapPost("/api/plan", async (HttpRequest r) =>
+    {
+        var err = host.RequestPlan((await Body(r))["text"]?.GetValue<string>() ?? "");
+        return err == null ? Results.Ok() : Results.BadRequest(new { error = err });
+    });
+    app.MapPost("/api/plan/approve", async (HttpRequest r) =>
+    {
+        var b = await Body(r);
+        var err = host.ApprovePlan(b["id"]?.GetValue<string>() ?? "", b["reason"]?.GetValue<string>());
+        return err == null ? Results.Ok() : Results.BadRequest(new { error = err });
+    });
+    app.MapPost("/api/plan/reject", async (HttpRequest r) =>
+    {
+        var b = await Body(r);
+        var err = host.RejectPlan(b["id"]?.GetValue<string>() ?? "", b["note"]?.GetValue<string>());
+        return err == null ? Results.Ok() : Results.BadRequest(new { error = err });
+    });
+    app.MapPost("/api/evidence", async () =>
+    {
+        try
+        {
+            var res = await host.BuildEvidenceAsync();
+            try { platform.OpenFile(Path.GetDirectoryName(res.Path)!); } catch (Exception) { }
+            return Results.Json(new { file = res.Path, res.Files, res.AuditLines, res.Shots, res.ManifestSha256 });
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
     });
     app.MapPost("/api/warmup", () => { host.WarmUp(); return Results.Ok(); });
     app.MapPost("/api/stop", () => { host.Stop(); return Results.Ok(); });

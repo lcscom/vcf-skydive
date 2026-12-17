@@ -302,6 +302,16 @@ public sealed class SelfTest
             return (platform.HooksInstalled, platform.HooksInstalled ? "저수준 마우스·키보드 후킹 설치됨" : "설치 실패: 사용자 개입 자동 정지 불가");
         });
 
+        await Step("증적 패키지 생성·검증", async () =>
+        {
+            // While the audit file is still open for writing (Windows file sharing) and screenshots keep coming.
+            await shots.FlushAsync(TimeSpan.FromSeconds(10));
+            var zip = Path.Combine(_outDir, "evidence-selftest.zip");
+            var res = Evidence.Build(audit.Directory, audit.SessionId, shots.SessionDir, "# 셀프테스트 증적\n", null, zip);
+            var chk = Evidence.Verify(zip);
+            return (chk.Ok && res.Shots > 0, chk.Ok ? $"파일 {res.Files}개 · 감사 {res.AuditLines}행 · 스크린샷 {res.Shots}장 검증 통과" : string.Join("; ", chk.Problems));
+        });
+
         if (_baseCfg.SourcePath != null)
             await Step("관리 설정 파일 권한", async () =>
             {

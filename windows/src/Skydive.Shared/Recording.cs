@@ -205,6 +205,8 @@ public static class TimelineReport
         ["refused_observation"] = "차단", ["agent_error"] = "오류", ["reset"] = "새 대화", ["open_console"] = "콘솔 열기",
         ["agent_start"] = "에이전트 시작", ["console_start"] = "콘솔 시작", ["watchdog"] = "워치독 정지",
         ["policy_denied"] = "정책 거부", ["queue"] = "큐", ["approval"] = "승인 기록", ["mode"] = "모드",
+        ["change_ticket"] = "변경요청 번호", ["plan_request"] = "계획 요청", ["plan"] = "변경 계획", ["plan_approved"] = "계획 승인",
+        ["plan_rejected"] = "계획 반려", ["plan_executed"] = "계획 실행 결과", ["evidence"] = "증적 패키지",
     };
 
     public static string Label(string type) => TypeKo.GetValueOrDefault(type, type);
@@ -222,11 +224,16 @@ public static class TimelineReport
     }
 
     /// <summary>The session's records in order, with each step's screenshot and the screenshot's recorded hash.</summary>
-    public static List<Entry> Read(string auditFile, string session)
+    public static List<Entry> Read(string auditFile, string session) => Read(AuditLog.ReadLinesShared(auditFile), session);
+
+    /// <summary>The session's records from every day file of the audit folder (a session may run past midnight).</summary>
+    public static List<Entry> ReadSession(string auditDir, string session) => Read(Evidence.SessionLines(auditDir, session), session);
+
+    public static List<Entry> Read(IEnumerable<string> lines, string session)
     {
         var hashes = new Dictionary<string, string>();
         var rows = new List<(JsonElement E, DateTimeOffset At, long Seq)>();
-        foreach (var line in AuditLog.ReadLinesShared(auditFile))
+        foreach (var line in lines)
         {
             if (line.Length == 0) continue;
             JsonElement e;
@@ -265,6 +272,13 @@ public static class TimelineReport
                 "queue" => Str(e, "action") switch { "add" => "대기열에 추가: " + Str(e, "reason"), "clear" => "대기열 비움", var a => a },
                 "approval" => (ok == true ? "승인" : "거부") + (Str(e, "reason") is { } why ? " · 사유: " + why : "") + (Str(e, "approver2") is { } a2 ? " · 2차 승인: " + a2 : ""),
                 "mode" => e.TryGetProperty("readOnly", out var ro) && ro.ValueKind == JsonValueKind.True ? "읽기 전용 켬" : "읽기 전용 끔",
+                "change_ticket" => Str(e, "ticket") is { } tk ? tk : "해제",
+                "plan_request" => Str(e, "goal"),
+                "plan" => $"{Str(e, "planId")} · {Str(e, "steps") ?? (e.TryGetProperty("steps", out var st) ? st.ToString() : "?")}단계{(Str(e, "problem") is { } pr ? " — " + pr : "")}",
+                "plan_approved" => $"{Str(e, "planId")} · {Str(e, "ticket")}{(Str(e, "reason") is { } rs ? " · 사유: " + rs : "")}",
+                "plan_rejected" => $"{Str(e, "planId")}{(Str(e, "note") is { } nt ? " · 수정 요청: " + nt : "")}",
+                "plan_executed" => $"{Str(e, "planId")} — {Str(e, "summary")}",
+                "evidence" => Str(e, "file"),
                 _ => "",
             } ?? "";
             return new Entry(r.At, r.Seq, type, text.Trim(), shot, shot != null && hashes.TryGetValue(shot, out var hh) ? hh : null, ok) { Raw = e };

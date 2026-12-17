@@ -16,6 +16,8 @@ pub enum Rule {
     Navigate,
     /// Task mentions "stuck": click the same text field every turn, never done (loop-guard tests).
     Stuck,
+    /// Windows console plan mode ("[계획 모드"): answer with a numbered change plan, change nothing.
+    Plan,
 }
 
 /// Entry names of the simulated Browser tree (docs/PROTOCOL.md).
@@ -289,7 +291,10 @@ pub fn respond(prompt: &str) -> (Rule, String) {
         Some((_, after)) => live_results(after),
         None => last_history(prompt).to_string(),
     };
-    let (rule, lines) = if is_browser_task(task) {
+    let (rule, lines) = if task.contains("[계획 모드") {
+        let summary = "현재 상태: 대상 화면을 조회했습니다\n1. NSX Manager > Networking > Segments · Add Segment · 이름 web-seg-02\n2. Connected Gateway T1-GW-01 선택 · 서브넷 10.10.2.1/24\n3. Save\n검증: 세그먼트 목록에서 web-seg-02 상태 Success 확인\n되돌리기: web-seg-02 삭제\n영향: 신규 세그먼트, 기존 워크로드 영향 없음";
+        (Rule::Plan, vec![json!({"action":"done","summary":summary})])
+    } else if is_browser_task(task) {
         browser(task, &app, &ui, &history)
     } else if !app.is_empty() && !app.eq_ignore_ascii_case("notes") {
         (
