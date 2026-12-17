@@ -73,6 +73,50 @@ public static class Tests
 
     // ------------------------------------------------------------------ protocol
 
+    public static void T_Agent_Pointer_Takeover_Rules()
+    {
+        // Agent pointer (default): the user may move their own mouse; clicks, wheel and keys still take over.
+        A.False(PointerRules.IsTakeover(MouseActivity.Move, PointerMode.Agent, 500), "move with agent pointer");
+        A.True(PointerRules.IsTakeover(MouseActivity.Button, PointerMode.Agent), "click with agent pointer");
+        A.True(PointerRules.IsTakeover(MouseActivity.Wheel, PointerMode.Agent), "wheel with agent pointer");
+        // System cursor: the cursor is shared, so a real move of more than 12 px takes over.
+        A.False(PointerRules.IsTakeover(MouseActivity.Move, PointerMode.System, 12));
+        A.True(PointerRules.IsTakeover(MouseActivity.Move, PointerMode.System, 13));
+        A.False(PointerRules.IsTakeover(MouseActivity.Other, PointerMode.System));
+
+        var cfg = ConsoleConfig.Parse("{}");
+        A.Eq(PointerMode.Agent, cfg.Ui.PointerMode, "default");
+        A.Eq(PointerMode.System, ConsoleConfig.Parse("{\"ui\":{\"systemCursor\":true}}").Ui.PointerMode);
+        A.False(JsonSerializer.Serialize(cfg, ConsoleConfig.JsonOptions).Contains("pointerMode", StringComparison.OrdinalIgnoreCase), "computed property not saved");
+        var shipped = ConsoleConfig.Load(Path.Combine(RepoRoot(), "config", "console.json"));
+        A.False(shipped.Ui.SystemCursor, "shipped config uses the agent pointer");
+    }
+
+    public static void T_Agent_Cursor_Glide_And_Art()
+    {
+        var path = PointerRules.Glide((0, 0), (300, 120), PointerRules.GlideSteps((0, 0), (300, 120)));
+        A.Eq((300, 120), path[^1], "ends on target");
+        A.True(path.Count is >= 3 and <= 13, "steps " + path.Count);
+        for (int i = 1; i < path.Count; i++) A.True(path[i].X >= path[i - 1].X && path[i].Y >= path[i - 1].Y, "monotonic");
+        A.True(path[0].X > 300 / path.Count, "ease-out: first hop is the longest");
+        A.Eq(3, PointerRules.GlideSteps((5, 5), (6, 6)), "short hop");
+        A.Eq(13, PointerRules.GlideSteps((0, 0), (5000, 0)), "long hop capped");
+
+        var art = AgentCursorArt.Render(false);
+        int Alpha(byte[] a, int x, int y) => a[(y * AgentCursorArt.Size + x) * 4 + 3];
+        A.Eq(AgentCursorArt.Size * AgentCursorArt.Size * 4, art.Length);
+        A.True(Alpha(art, 0, 0) > 0, "tip at the top-left pixel");
+        A.True(Alpha(art, 4, 12) == 255, "body is opaque");
+        A.Eq(0, Alpha(art, 30, 2), "outside the arrow is transparent");
+        // Premultiplied: no channel exceeds alpha.
+        for (int i = 0; i < art.Length; i += 4) A.True(art[i] <= art[i + 3] && art[i + 1] <= art[i + 3] && art[i + 2] <= art[i + 3], "premultiplied at " + i / 4);
+        // Body is violet (blue > red > green), pressed is brighter.
+        int o = (12 * AgentCursorArt.Size + 4) * 4;
+        A.True(art[o] > art[o + 2] && art[o + 2] > art[o + 1], "violet body");
+        var pressed = AgentCursorArt.Render(true);
+        A.True(pressed[o + 1] > art[o + 1], "pressed is brighter");
+    }
+
     public static void T_Protocol_Parses_Core_Messages()
     {
         var a = (AgentEvent.Action)AgentEvent.Parse("""{"type":"action","id":"t1a1","step":1,"action":{"action":"click","target":"e3","irreversible":true}}""");

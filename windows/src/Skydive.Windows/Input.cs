@@ -87,6 +87,36 @@ public sealed class InputInjector
         if (dx != 0) Send(Mouse(MOUSEEVENTF_HWHEEL, data: Math.Clamp(dx, -50, 50) * 120));
     }
 
+    /// <summary>Whether the user holds a mouse button right now (dragging, selecting): a click of ours in
+    /// between would break their gesture, so agent-pointer clicks wait for it.</summary>
+    public static bool UserButtonDown =>
+        (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 || (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0 || (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+
+    /// <summary>A real click at (x, y), then the cursor goes back to where the user had it (agent pointer).
+    /// Chromium only takes real input, so the cursor visits the target for ~15 ms. The move back is tagged,
+    /// so it is not a takeover.</summary>
+    public void ClickRestoringCursor(int x, int y)
+    {
+        bool saved = GetCursorPos(out var home);
+        Click(x, y);
+        RestoreCursor(saved, home, x, y);
+    }
+
+    /// <summary>A wheel scroll at (x, y) that leaves the user's cursor where it was (agent pointer).</summary>
+    public void ScrollRestoringCursor(int x, int y, int dy, int dx = 0)
+    {
+        bool saved = GetCursorPos(out var home);
+        Scroll(x, y, dy, dx);
+        RestoreCursor(saved, home, x, y);
+    }
+
+    private void RestoreCursor(bool saved, POINT home, int x, int y)
+    {
+        if (!saved || (home.X == x && home.Y == y)) return;
+        Thread.Sleep(15); // let the target read the button-up at the click point first
+        MoveTo(home.X, home.Y);
+    }
+
     public void Chord(IReadOnlyList<ushort> vks)
     {
         var list = new List<INPUT>();
@@ -164,6 +194,9 @@ public sealed class Win32Loop : IDisposable
     public string? HotkeyError { get; private set; }
     public bool HooksInstalled { get; private set; }
 
+    /// <summary>Agent pointer (default): moving the mouse is not a takeover. System: it is (shared cursor).</summary>
+    public PointerMode Pointer { get; set; } = PointerMode.Agent;
+
     /// <summary>Start watching for takeover. Off while nothing runs, so idle typing costs nothing.</summary>
     public volatile bool MonitorInput;
 
@@ -239,12 +272,21 @@ public sealed class Win32Loop : IDisposable
             int msg = (int)wParam;
             if (!ours && !overHud)
             {
-                if (msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_MOUSEWHEEL or WM_MOUSEHWHEEL) Raise("mouse");
-                else if (msg == WM_MOUSEMOVE)
+                var activity = msg switch
+                {
+                    WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN => MouseActivity.Button,
+                    WM_MOUSEWHEEL or WM_MOUSEHWHEEL => MouseActivity.Wheel,
+                    WM_MOUSEMOVE => MouseActivity.Move,
+                    _ => MouseActivity.Other,
+                };
+                int moved = 0;
+                if (activity == MouseActivity.Move)
                 {
                     if (!_anchorSet) { _mouseAnchor = m.pt; _anchorSet = true; }
-                    else if (Math.Abs(m.pt.X - _mouseAnchor.X) + Math.Abs(m.pt.Y - _mouseAnchor.Y) > 12) Raise("mouse");
+                    moved = Math.Abs(m.pt.X - _mouseAnchor.X) + Math.Abs(m.pt.Y - _mouseAnchor.Y);
                 }
+                // With the agent's own pointer a plain move is the user using their mouse, not a takeover.
+                if (PointerRules.IsTakeover(activity, Pointer, moved)) Raise("mouse");
             }
             else if (ours) _anchorSet = false;
         }

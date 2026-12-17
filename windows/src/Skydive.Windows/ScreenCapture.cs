@@ -12,12 +12,15 @@ public sealed class GdiScreenCapture : IScreenCapture
     private readonly Func<IntPtr> _target;
     private readonly Func<RECT?> _hud;
     private readonly bool _windowOnly;
+    private readonly Func<RECT?> _overlay;
 
-    public GdiScreenCapture(Func<IntPtr> target, Func<RECT?> hud, bool windowOnly)
+    /// <param name="overlay">The agent cursor's rectangle when capture cannot exclude it on its own (older Windows).</param>
+    public GdiScreenCapture(Func<IntPtr> target, Func<RECT?> hud, bool windowOnly, Func<RECT?>? overlay = null)
     {
         _target = target;
         _hud = hud;
         _windowOnly = windowOnly;
+        _overlay = overlay ?? (() => null);
     }
 
     public CapturedFrame? Capture()
@@ -45,6 +48,7 @@ public sealed class GdiScreenCapture : IScreenCapture
             Marshal.Copy(bits, buf, 0, buf.Length);
             var frame = new CapturedFrame(buf, w, h, w * 4, x, y);
             if (_hud() is { } hud) Imaging.Fill(frame, hud.Left - x, hud.Top - y, hud.Width, hud.Height, 0x1C, 0x14, 0x0C);
+            if (_overlay() is { } o) Imaging.Fill(frame, o.Left - x, o.Top - y, o.Width, o.Height, 0x1C, 0x14, 0x0C);
             return frame;
         }
         finally

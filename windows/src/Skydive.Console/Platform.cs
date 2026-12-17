@@ -61,6 +61,7 @@ public sealed class WindowsPlatform : IPlatform
 {
     private readonly ConsoleConfig _cfg;
     private readonly HudWindow _hud = new();
+    private readonly AgentCursor? _cursor;
     private readonly Win32Loop _loop;
     private readonly ScreenWatcher? _watcher;
     private readonly UiaDesktop _desktop;
@@ -70,17 +71,29 @@ public sealed class WindowsPlatform : IPlatform
     public WindowsPlatform(ConsoleConfig cfg)
     {
         _cfg = cfg;
-        _loop = new Win32Loop { IsOwnWindow = _hud.Owns, OwnRect = _hud.Rect };
+        _loop = new Win32Loop { IsOwnWindow = _hud.Owns, OwnRect = _hud.Rect, Pointer = cfg.Ui.PointerMode };
         _loop.Start(KeyChord.Parse(cfg.Ui.Hotkey));
         if (_loop.HotkeyError != null) _warnings.Add(_loop.HotkeyError);
-        if (!_loop.HooksInstalled) _warnings.Add("입력 감시 후킹을 설치하지 못했습니다: 사용자가 마우스를 움직여도 자동으로 멈추지 않습니다 (정지 버튼 사용)");
+        if (!_loop.HooksInstalled) _warnings.Add("입력 감시 후킹을 설치하지 못했습니다: 사용자가 클릭하거나 키를 눌러도 자동으로 멈추지 않습니다 (정지 버튼 사용)");
         if (cfg.Watch.ScreenWatch)
         {
             _watcher = new ScreenWatcher(cfg.Watch.Fps) { Exclude = _hud.Rect };
             _watcher.Start();
         }
         _desktop = new UiaDesktop(cfg, new InputInjector(), _loop, _watcher, _hud.Owns);
+        if (cfg.Ui.PointerMode == PointerMode.Agent)
+        {
+            _cursor = new AgentCursor();
+            _cursor.Start();
+            if (_cursor.Available) _desktop.OnPointer = _cursor.Show;
+            else _warnings.Add("에이전트 커서 창을 만들지 못했습니다: 동작은 같고 보라색 커서만 보이지 않습니다");
+        }
     }
+
+    /// <summary>The agent cursor overlay, when the agent pointer is on (null with ui.systemCursor).</summary>
+    public AgentCursor? Cursor => _cursor;
+    public string PointerDescription => _cfg.Ui.PointerMode == PointerMode.Agent
+        ? "에이전트 커서 (사용자 마우스는 그대로)" : "시스템 커서 (에이전트가 마우스를 움직임)";
 
     public IDesktop Desktop => _desktop;
     public bool IsSimulator => false;
@@ -127,7 +140,7 @@ public sealed class WindowsPlatform : IPlatform
     }
 
     public IScreenCapture? CreateCapture(ConsoleConfig cfg) =>
-        new GdiScreenCapture(() => _desktop.TargetWindow, _hud.Rect, cfg.Recording.Scope != "screen");
+        new GdiScreenCapture(() => _desktop.TargetWindow, _hud.Rect, cfg.Recording.Scope != "screen", () => _cursor?.Rect());
 
     public void OpenFile(string path)
     {
@@ -147,6 +160,7 @@ public sealed class WindowsPlatform : IPlatform
     public void Dispose()
     {
         _watcher?.Dispose();
+        _cursor?.Dispose();
         _loop.Dispose();
         _desktop.Dispose();
     }

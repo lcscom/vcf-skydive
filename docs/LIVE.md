@@ -49,7 +49,9 @@ Defects in the PoC (v0.2), most costly first:
    each, with no notion of where the change happened.
 6. **No start-before-finish.** Speech is only sent after 1.2 s of silence; the model and the
    cache sit idle while the user talks.
-7. **No user takeover.** The agent keeps clicking while the user moves the mouse.
+7. **No user takeover.** The agent keeps clicking while the user moves the mouse. (Fixed with
+   takeover on click/scroll/keys; with the agent's own pointer, a plain mouse move no longer has
+   to stop it, see §2.4.)
 
 ## 2. Design
 
@@ -139,9 +141,20 @@ it may be wrong.
 - **Regions**: every observation carries the union of dirty rectangles since the previous one.
   With `SKYDIVE_SEND_SCREENSHOT=1` it also carries JPEG crops of those rectangles (largest 3,
   each ≤ 512 px wide) instead of a full-screen PNG.
-- **InputMonitor**: a global `NSEvent` monitor for mouse down, scroll, key down and mouse moves of
-  more than 8 pt. Events the executor posts are tagged (`eventSourceUserData`) and ignored. Real
-  input while acting sends `user_activity`.
+- **InputMonitor**: a global `NSEvent` monitor for mouse down, scroll and key down. Events the
+  executor posts are tagged (`eventSourceUserData`) and ignored. Real input while acting sends
+  `user_activity`. Just moving the mouse does not: the agent has its own pointer (below), so the
+  user can keep using theirs.
+- **Agent pointer** (`VirtualMouse`, `PointerMode.virtual`, the default): clicks and scrolls are
+  posted to the target app's process (`CGEvent.postToPid`) with the target window number (event
+  field 51) and a window-relative position (`CGEventSetWindowLocation`), so the system cursor does
+  not move. Measured on macOS 27: native AppKit controls take such clicks and Chrome web content
+  takes such scrolls, but Chromium drops pid-targeted mouse buttons and moves (they never reach
+  the page, key window or not). A click into web content is therefore a real click whose cursor is
+  moved back to where the user had it right away (it visits the target for a few ms), and it is
+  skipped while the user holds a mouse button. A purple agent cursor (`AgentCursor`, a
+  click-through overlay the screen watcher does not see) glides to each click and scroll.
+  `UseSystemCursor` (app defaults) or `SKYDIVE_SYSTEM_CURSOR=1` (CLI) restores real-cursor events.
 
 ## 3. Protocol v0.3 additions
 

@@ -110,7 +110,7 @@ if (cfg.Audit.Enabled)
             audit = new AuditLog(Path.GetFullPath(dir));
             // The config's hash makes every change to the managed settings visible in the trail.
             string? cfgSha = cfg.SourcePath != null && File.Exists(cfg.SourcePath) ? Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(cfg.SourcePath))).ToLowerInvariant() : null;
-            if (audit.Write("console_start", ("version", Assembly.GetExecutingAssembly().GetName().Version?.ToString()), ("sim", sim), ("config", cfg.SourcePath), ("configSha256", cfgSha))) break;
+            if (audit.Write("console_start", ("version", Assembly.GetExecutingAssembly().GetName().Version?.ToString()), ("sim", sim), ("config", cfg.SourcePath), ("configSha256", cfgSha), ("pointer", cfg.Ui.SystemCursor ? "system" : "agent"))) break;
             audit.Dispose();
             audit = null;
         }
@@ -256,6 +256,7 @@ void ConfigureApp(WebApplication app)
             auditFile = audit?.CurrentFile,
             allowedHosts = allow.Patterns,
             hooks = platform.HooksInstalled,
+            pointer = cfg.Ui.SystemCursor ? "system" : "agent",
             screenWatch = platform.ScreenWatchRunning,
         recording = host.Recorder?.SessionDir,
         readOnly = host.ReadOnly,

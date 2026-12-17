@@ -17,7 +17,7 @@ Windows 호스트(UI Automation·SendInput)와 금융권 내부망에 맞춘 정
 - **런북**: 경보 요약, 응답 없는 호스트, 인증서 만료, DFW 미게시 변경, Avi VS·Pool 상태 등 15개 기본 런북.
   `console.json`의 `runbooks`에 조직 런북을 추가합니다.
 - **HUD**: 화면 오른쪽 아래 항상 위 창. 실행 로그, 대상 창·주소와 허용 여부, 승인 카드, 런북, 콘솔 바로 열기.
-  `Ctrl+Alt+Space`로 언제든 불러옵니다. 마우스를 움직이거나 키를 누르면 즉시 멈춥니다.
+  `Ctrl+Alt+Space`로 언제든 불러옵니다. 클릭·휠·키 입력을 하면 즉시 멈춥니다.
 - **단계별 스크린샷 타임라인**: 명령, 매 화면 관측, 각 동작 직전(누를 대상에 빨간 테두리), 승인 요청, 사용자 개입·정지,
   결과마다 화면을 찍어 `0001_163012-345_command.jpg`처럼 순번·시각을 붙여 저장합니다. 각 사진은 감사 로그에 SHA-256과 함께
   기록되고, 같은 폴더의 `timeline.html`이 기록과 사진을 시간순으로 묶습니다. HUD의 📷로 그 시점 화면을, 카메라 버튼으로
@@ -46,6 +46,12 @@ Windows 호스트(UI Automation·SendInput)와 금융권 내부망에 맞춘 정
 - **VCF/ANS 깊이 (v0.6)**: 변경 후 목록을 다시 열어 상태를 읽고 "검증: …"으로 보고하는 규칙, Edge 노드·BGP 요약·Fleet Management 경로 보강,
   런북 32개(일일 인프라 점검·주간 만료 점검 **세트**는 큐로 한 번에 실행), **변경 작업 결과서**(개요·설정 해시·명령별 결과와 검증·승인 내역과
   2차 승인 인증 여부·정책 거부·스크린샷 색인).
+- **에이전트 포인터 (v0.7, upstream open-skydive 반영)**: 에이전트가 사용자 마우스를 빼앗지 않습니다.
+  일반 Windows 컨트롤은 UI Automation 패턴으로 눌러 커서가 움직이지 않고, Edge 웹 화면은 실제 입력만 받으므로
+  실제 클릭·휠 직후 커서를 사용자가 둔 자리로 바로 되돌립니다(약 15 ms 방문). 사용자가 마우스 버튼을 누르고 있는 동안은 누르지 않습니다.
+  보라색 **에이전트 커서**(클릭 통과·항상 위·화면 캡처 제외)가 클릭·스크롤 지점으로 미끄러져 가서 어디를 누르는지 보여 줍니다.
+  마우스를 **움직이기만 하는 것은 개입이 아닙니다**(클릭·휠·키는 여전히 즉시 정지). `ui.systemCursor: true`면 예전 방식
+  (커서를 실제로 옮기고, 12 px 넘게 움직이면 정지)으로 돌아갑니다.
 - **음성(선택)**: 사내 Whisper 호환 엔드포인트(`/audio/transcriptions`)를 지정하면 🎤 버튼이 생깁니다.
   녹음을 시작하는 순간 에이전트가 화면을 미리 읽어 둡니다(warm-up).
 
@@ -110,7 +116,7 @@ Windows 단축키 허용목록·민감 앱 목록, `alt+left`/`f5` 화면 전환
 ```powershell
 cd open-skydive\windows
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
-# → windows\dist\SkydiveVCF-0.6.0-win-x64.zip (+ SHA256)
+# → windows\dist\SkydiveVCF-0.7.0-win-x64.zip (+ SHA256)
 ```
 
 - 테스트(코어 + C# 단위 + 실제 코어·mock LLM 통합)를 먼저 돌리고, 콘솔을 self-contained 단일 파일로 게시합니다.
@@ -131,14 +137,14 @@ zip과 SHA256 값을 반출·반입 절차에 따라 내부망으로 옮깁니�
 ```
 
 점검 항목: 전용 브라우저 실행, UIA 관측(버튼·필터·링크·체크박스·암호 필드), UIA 응답 시간, 주소 읽기·허용 판정, 데이터그리드 행 라벨,
-실제 마우스 클릭, 한글 포함 텍스트 입력, 체크박스 상태, 필터 입력+Enter, 스크롤, **가려진 버튼 거부**, **암호 필드 입력 거부**,
+실제 마우스 클릭, **에이전트 포인터(클릭 후 사용자 커서 제자리·에이전트 커서 표시)**, 한글 포함 텍스트 입력, 체크박스 상태, 필터 입력+Enter, 스크롤, **가려진 버튼 거부**, **암호 필드 입력 거부**,
 **Win+R 차단**, **주소창 외부 주소 거부**, **허용 목록 밖 페이지 차단과 뒤로 가기만 허용**, 화면 변화 감지, 스크린샷 캡처, 자격 증명 관리자,
 입력 감시 후킹, 관리 설정 파일 권한, 사내 LLM 연결(참고). 시험 페이지의 접근성 트리와 이벤트는 이 저장소에서 Chrome으로 확인했습니다.
 
 ## 설치 (내부망 PC, 관리자 PowerShell)
 
 ```powershell
-Expand-Archive SkydiveVCF-0.6.0-win-x64.zip C:\Temp\SkydiveVCF
+Expand-Archive SkydiveVCF-0.7.0-win-x64.zip C:\Temp\SkydiveVCF
 cd C:\Temp\SkydiveVCF
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 notepad $env:ProgramData\SkydiveVCF\console.json      # llm.baseUrl, allowedHosts, endpoints 수정
@@ -181,6 +187,7 @@ notepad $env:ProgramData\SkydiveVCF\console.json      # llm.baseUrl, allowedHost
 | `audit.redactPatterns` | `[]`(기본 규칙 사용) | 마스킹 정규식 |
 | `ui.hotkey` | `ctrl+alt+space` | HUD 호출 |
 | `ui.confirmEveryAction` | `false` | 감독 모드 |
+| `ui.systemCursor` | `false` | `false`: 에이전트 커서(사용자 마우스 유지), `true`: 시스템 커서를 직접 이동 |
 | `ui.maxElements` | `250` | 관측당 요소 수 상한(페이지 내용 우선) |
 | `stt.baseUrl` | `""` | 음성 인식 엔드포인트. 비우면 음성 끔 |
 | `endpoints`, `runbooks` | 견본 8개 / 15개 | HUD 바로 열기와 런북 목록 |
@@ -195,7 +202,7 @@ PAIS 예시: PAIS에 띄운 모델의 OpenAI 호환 URL을 `llm.baseUrl`에, 모
 3. 승인 카드가 뜨면 내용을 확인하고 **승인하고 실행**. `Enter`·`Esc`는 거부입니다.
 4. 📷를 누르면 그 단계의 화면이 열리고(◀ ▶로 이동), 머리글의 카메라 버튼은 세션 전체 타임라인을 엽니다.
    감사용 사본은 `%ProgramData%\SkydiveVCF\audit\shots\<날짜>\<세션>\timeline.html`에 남습니다.
-5. 멈추려면 마우스를 움직이거나 **정지**(`Esc`). 이어서 말하면 같은 맥락에서 계속합니다. **새 대화**는 맥락을 지웁니다.
+5. 멈추려면 아무 곳이나 클릭하거나 키를 누르거나 **정지**(`Esc`). 마우스를 움직이기만 해서는 멈추지 않습니다. 이어서 말하면 같은 맥락에서 계속합니다. **새 대화**는 맥락을 지웁니다.
 
 명령행: `SkydiveVcf.exe --check-config`, `--verify-audit <파일>`, `--config <경로>`, `--no-hud`, `--sim`.
 

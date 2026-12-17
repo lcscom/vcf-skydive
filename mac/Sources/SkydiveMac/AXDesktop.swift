@@ -18,6 +18,16 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
     /// Attach images: with a running `watcher`, JPEG crops of the largest changed regions;
     /// otherwise a full-screen PNG (macOS 14+). Both need Screen Recording permission.
     public var screenshots: Bool
+    /// How clicks and scrolls reach apps (see `PointerMode`). Default: the agent's own pointer.
+    public let pointerMode: PointerMode
+
+    /// Called (on the acting thread) where each click or scroll lands, before it is sent, so the
+    /// app can draw the agent's cursor there.
+    public var onPointer: (@Sendable (PointerEvent) -> Void)? {
+        get { lock.withLock { _onPointer } }
+        set { lock.withLock { _onPointer = newValue } }
+    }
+    private var _onPointer: (@Sendable (PointerEvent) -> Void)?
 
     /// Tag on every CGEvent this desktop posts (`eventSourceUserData`), so `InputMonitor` can tell
     /// the executor's input from the user's.
@@ -41,10 +51,11 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
     /// (long sessions in one browser tab would otherwise grow without bound).
     static let maxRememberedIds = 5000
 
-    public init(maxElements: Int = 200, maxDepth: Int = 25, screenshots: Bool = false) {
+    public init(maxElements: Int = 200, maxDepth: Int = 25, screenshots: Bool = false, pointerMode: PointerMode = .virtual) {
         self.maxElements = maxElements
         self.maxDepth = maxDepth
         self.screenshots = screenshots
+        self.pointerMode = pointerMode
     }
 
     /// Screen watcher for changed regions, crops and settle detection. Optional: without one
@@ -388,20 +399,28 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         switch action.kind {
         case .click(let target):
             guard let el = element(target) else { return .failure("unknown target \(target)") }
+            if let f = Self.frame(of: el), f.width >= 1, f.height >= 1 { notifyPointer(.click(CGPoint(x: f.midX, y: f.midY))) }
             // Web content: a real click. AXPress is not a user gesture to the page, so a link that
             // opens a new tab (Naver's 뉴스) "succeeded" and did nothing. Only when a hit test at
             // the element's current center finds this very element (see verifiedClickPoint).
-            if lock.withLock({ webIds.contains(target) }), let p = Self.verifiedClickPoint(for: el) {
-                Self.click(at: p)
+            if lock.withLock({ webIds.contains(target) }), let hit = Self.verifiedClickPoint(for: el) {
+                if pointerMode == .virtual {
+                    // Chromium drops pid-targeted clicks: click for real, then give the cursor back.
+                    guard !VirtualMouse.userButtonDown else { return .failure("the user is holding the mouse button; not clicking") }
+                    VirtualMouse.clickRestoringCursor(at: hit.point)
+                } else {
+                    Self.click(at: hit.point)
+                }
                 return .success
             }
             if AXUIElementPerformAction(el, "AXPress" as CFString) == .success { return .success }
-            // Text fields etc. often have no AXPress: focus + real click at the center.
+            // Text fields etc. often have no AXPress: focus + a click at the center.
             let focused = AXUIElementSetAttributeValue(el, "AXFocused" as CFString, kCFBooleanTrue) == .success
             // A coordinate click only where a hit test finds this element: an overlay or another
             // window must never receive it.
-            if let p = Self.verifiedClickPoint(for: el) {
-                Self.click(at: p)
+            if let hit = Self.verifiedClickPoint(for: el) {
+                if pointerMode == .virtual, VirtualMouse.click(at: hit.point, in: hit.window) { return .success }
+                Self.click(at: hit.point)
                 return .success
             }
             return focused ? .success : .failure("\(target) cannot be pressed and is covered or off-screen")
@@ -418,10 +437,21 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
             return .success
 
         case .scroll(let target, let dy):
+            var point: CGPoint?
             if let t = target {
                 guard let f = frame(t) ?? element(t).flatMap(Self.frame(of:)) else { return .failure("unknown target \(t)") }
-                Self.moveMouse(to: CGPoint(x: f.midX, y: f.midY))
+                point = CGPoint(x: f.midX, y: f.midY)
+            } else if pointerMode == .virtual {
+                // No target: the middle of the target app's focused window, not wherever the
+                // user's cursor happens to be.
+                point = currentTarget().flatMap { Self.focusedWindowFrame(pid: $0.processIdentifier) }.map { CGPoint(x: $0.midX, y: $0.midY) }
             }
+            if pointerMode == .virtual, let p = point, let w = VirtualMouse.topWindow(at: p),
+               w.pid != ProcessInfo.processInfo.processIdentifier {
+                notifyPointer(.scroll(p))
+                if VirtualMouse.scroll(dy: dy, at: p, in: w) { return .success }
+            }
+            if let p = point { Self.moveMouse(to: p) }
             // Protocol: positive dy scrolls content down (towards the end); CG wheel is the opposite.
             let src = CGEventSource(stateID: .hidSystemState)
             Self.post(CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1,
@@ -439,6 +469,16 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         case .unknown(let n):
             return .failure("unsupported action \(n)")
         }
+    }
+
+    private func notifyPointer(_ e: PointerEvent) {
+        onPointer?(e)
+    }
+
+    static func focusedWindowFrame(pid: pid_t) -> CGRect? {
+        let app = AXUIElementCreateApplication(pid)
+        guard let w = elementAttr(app, "AXFocusedWindow") ?? elementAttr(app, "AXMainWindow") else { return nil }
+        return frame(of: w)
     }
 
     /// Keystrokes go to whichever app is active. If that is this process (the user just clicked
@@ -546,16 +586,16 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
     /// overlay may have appeared since, and a coordinate click must never hit something the model
     /// did not choose. Checks that no other window is on top there, and that the accessibility
     /// hit test at that point returns `el` or one of its descendants.
-    static func verifiedClickPoint(for el: AXUIElement) -> CGPoint? {
+    static func verifiedClickPoint(for el: AXUIElement) -> (point: CGPoint, window: WindowHit)? {
         guard let f = frame(of: el), f.width >= 1, f.height >= 1, let pid = pid(of: el) else { return nil }
         let p = CGPoint(x: f.midX, y: f.midY)
-        guard topWindowOwner(at: p) == pid else { return nil }
+        guard let window = VirtualMouse.topWindow(at: p), window.pid == pid else { return nil }
         let app = AXUIElementCreateApplication(pid)
         var hit: AXUIElement?
         guard AXUIElementCopyElementAtPosition(app, Float(p.x), Float(p.y), &hit) == .success,
               var node = hit else { return nil }
         for _ in 0..<12 {
-            if CFEqual(node, el) { return p }
+            if CFEqual(node, el) { return (p, window) }
             guard let parent = elementAttr(node, "AXParent") else { return nil }
             node = parent
         }
@@ -565,21 +605,6 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
     static func pid(of el: AXUIElement) -> pid_t? {
         var pid: pid_t = 0
         return AXUIElementGetPid(el, &pid) == .success ? pid : nil
-    }
-
-    /// Owner of the topmost window containing `p` (screen points, top-left origin). Floating
-    /// windows (layer > 0, like this HUD) count: a real click there would hit them instead.
-    static func topWindowOwner(at p: CGPoint) -> pid_t? {
-        let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return nil }
-        for w in list {
-            guard let layer = w[kCGWindowLayer as String] as? Int, (0..<20).contains(layer),
-                  let alpha = w[kCGWindowAlpha as String] as? Double, alpha > 0,
-                  let b = w[kCGWindowBounds as String] as? NSDictionary,
-                  let r = CGRect(dictionaryRepresentation: b), r.contains(p) else { continue }
-            return (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
-        }
-        return nil
     }
 
     static func moveMouse(to p: CGPoint) {

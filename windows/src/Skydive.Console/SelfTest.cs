@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using Skydive.Policy;
 using Skydive.Windows;
+using Skydive.Windows.Interop;
 
 namespace Skydive.Console;
 
@@ -153,6 +154,30 @@ public sealed class SelfTest
             var b = Find("button", "Add Segment") ?? throw new Exception("button not found");
             var r = await desk.PerformAsync(AgentAction.Click(b.Id));
             return (r.Ok && Saw("click:add-segment"), r.Ok ? "페이지가 클릭을 받음" : r.Error!);
+        });
+
+        await Step("에이전트 포인터 (사용자 커서 유지)", async () =>
+        {
+            if (cfg.Ui.SystemCursor) return (true, "ui.systemCursor = true: 시스템 커서 모드 (확인 생략)");
+            await Look(500);
+            var b = Find("button", "Toggle Banner") ?? throw new Exception("button not found");
+            // Where "the user" left the mouse: a corner away from the button.
+            int hx = Native.GetSystemMetrics(0) - 6, hy = Native.GetSystemMetrics(1) - 6;
+            Native.SetCursorPos(hx, hy);
+            await Task.Delay(100);
+            int shownBefore = platform.Cursor?.Shown ?? 0;
+            var r = await desk.PerformAsync(AgentAction.Click(b.Id));
+            var clicked = r.Ok && Saw("click:banner");
+            await Task.Delay(150);
+            Native.GetCursorPos(out var now);
+            bool home = Math.Abs(now.X - hx) <= 1 && Math.Abs(now.Y - hy) <= 1;
+            var cur = platform.Cursor;
+            bool overlay = cur is { Available: true } && cur.Shown > shownBefore;
+            // Put the page back as it was (banner hidden) for the checks that follow.
+            if (clicked) { await Look(300); if (Find("button", "Toggle Banner") is { } b2) await desk.PerformAsync(AgentAction.Click(b2.Id)); await Task.Delay(300); }
+            return (clicked && home && overlay,
+                $"{(clicked ? "페이지가 클릭을 받음" : "클릭 실패: " + r.Error)} · 커서 {(home ? "제자리" : $"이동됨 ({now.X},{now.Y})")}"
+                + $" · 에이전트 커서 {(overlay ? "표시" : "없음")}{(cur?.ExcludedFromCapture == true ? " (캡처 제외)" : cur is { Available: true } ? " (캡처에서 가림 처리)" : "")}");
         });
 
         await Step("텍스트 입력 (Segment Name)", async () =>

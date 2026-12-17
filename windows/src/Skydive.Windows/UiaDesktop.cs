@@ -97,6 +97,27 @@ public sealed class UiaDesktop : IDesktop, IDisposable
         _watcher = watcher;
         _isOwnWindow = isOwnWindow;
         _maxElements = Math.Clamp(cfg.Ui.MaxElements, 40, 1000);
+        Pointer = cfg.Ui.PointerMode;
+    }
+
+    /// <summary>Agent pointer (default): the user's cursor is put back after each real click or scroll.</summary>
+    public PointerMode Pointer { get; }
+    /// <summary>Where the agent clicked or scrolled, for the on-screen agent cursor.</summary>
+    public Action<PointerEvent>? OnPointer { get; set; }
+
+    private const string ButtonHeldError = "the user is holding a mouse button (dragging or selecting); wait, then observe again";
+
+    private void RealClick(POINT p)
+    {
+        OnPointer?.Invoke(new PointerEvent(PointerKind.Click, p.X, p.Y));
+        if (Pointer == PointerMode.Agent) _input.ClickRestoringCursor(p.X, p.Y);
+        else _input.Click(p.X, p.Y);
+    }
+
+    private void ShowAt(double[]? rect, PointerKind kind)
+    {
+        if (rect != null && rect[2] >= 1 && rect[3] >= 1)
+            OnPointer?.Invoke(new PointerEvent(kind, (int)Math.Round(rect[0] + rect[2] / 2), (int)Math.Round(rect[1] + rect[3] / 2)));
     }
 
     // ------------------------------------------------------------------ target window
@@ -569,17 +590,23 @@ public sealed class UiaDesktop : IDesktop, IDisposable
         bool preferMouse = x.InWeb || x.Role is "textfield" or "passwordfield" or "combobox" or "document";
         if (preferMouse && VerifiedPoint(el, rect) is { } p)
         {
-            _input.Click(p.X, p.Y);
+            if (InputInjector.UserButtonDown) return ActionOutcome.Failure(ButtonHeldError);
+            RealClick(p);
             return ActionOutcome.Success;
         }
         // Web content whose centre is covered (a modal dialog, a banner) is not clicked through accessibility
         // either: an operator could not click it, so the agent must deal with what is on top first.
         if (x.InWeb && rect != null && rect[2] >= 1 && rect[3] >= 1)
             return ActionOutcome.Failure($"{id} is covered by another element or window (a dialog may be open); observe and handle what is on top");
-        if (TryPatterns(el)) return ActionOutcome.Success;
+        if (TryPatterns(el))
+        {
+            ShowAt(rect, PointerKind.Click); // no cursor moved: only the agent cursor shows where
+            return ActionOutcome.Success;
+        }
         if (VerifiedPoint(el, rect) is { } q)
         {
-            _input.Click(q.X, q.Y);
+            if (InputInjector.UserButtonDown) return ActionOutcome.Failure(ButtonHeldError);
+            RealClick(q);
             return ActionOutcome.Success;
         }
         try
@@ -742,7 +769,10 @@ public sealed class UiaDesktop : IDesktop, IDisposable
         var under = WindowFromPoint(p);
         if (under == IntPtr.Zero || GetAncestor(under, GA_ROOT) != GetAncestor(_observedHwnd, GA_ROOT))
             return ActionOutcome.Failure("another window covers that spot");
-        _input.Scroll(p.X, p.Y, dy, dx);
+        if (InputInjector.UserButtonDown) return ActionOutcome.Failure(ButtonHeldError);
+        OnPointer?.Invoke(new PointerEvent(PointerKind.Scroll, p.X, p.Y));
+        if (Pointer == PointerMode.Agent) _input.ScrollRestoringCursor(p.X, p.Y, dy, dx);
+        else _input.Scroll(p.X, p.Y, dy, dx);
         return ActionOutcome.Success;
     }
 

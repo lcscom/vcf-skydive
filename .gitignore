@@ -13,3 +13,16 @@
 xcuserdata/
 .idea/
 .vscode/
+
+# local agent / infra notes and access material (keep out of the public repo)
+.claude/settings.local.json
+CLAUDE.local.md
+.ssh/
+ssh_config
+known_hosts
+id_rsa*
+id_ed25519*
+*.ovpn
+wg*.conf
+*.sqlite
+*.nsys-rep

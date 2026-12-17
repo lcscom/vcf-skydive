@@ -48,7 +48,10 @@ final class HUDModel: ObservableObject {
     /// One desktop for the app's lifetime, so element ids stay stable across agent restarts too.
     /// The app trusts only its own defaults, not its environment (see `AgentLocator`).
     private static let appEnvironment: [String: String] = [:]
-    private let desktop = AXDesktop(screenshots: UserDefaults.standard.bool(forKey: "SendScreenshot"))
+    private let desktop = AXDesktop(screenshots: UserDefaults.standard.bool(forKey: "SendScreenshot"),
+                                    pointerMode: UserDefaults.standard.bool(forKey: "UseSystemCursor") ? .system : .virtual)
+    /// Where the agent clicks and scrolls, drawn apart from the user's own pointer.
+    private let agentCursor = AgentCursor()
     private var watcher: ScreenWatcher?
     private var inputMonitor: InputMonitor?
     private let confirmDialog = ConfirmDialog()
@@ -141,6 +144,10 @@ final class HUDModel: ObservableObject {
         refreshStatus(promptAX: true)
         append(status)
         startInputMonitor()
+        desktop.onPointer = { [weak self] event in
+            Task { @MainActor in self?.agentCursor.show(event) }
+        }
+        append("pointer: \(desktop.pointerMode == .virtual ? "agent cursor (your mouse stays yours)" : "system cursor")")
         Task { await startScreenWatching() }
         let args = CommandLine.arguments
         func arg(_ name: String) -> String? {

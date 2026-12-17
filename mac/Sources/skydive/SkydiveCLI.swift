@@ -171,7 +171,8 @@ struct SkydiveCLI {
                 FileHandle.standardError.write(Data((AXDesktop.permissionHelp + "\n").utf8))
                 exit(1)
             }
-            desktop = AXDesktop(screenshots: opts.screenshot)
+            desktop = AXDesktop(screenshots: opts.screenshot,
+                                pointerMode: ProcessInfo.processInfo.environment["SKYDIVE_SYSTEM_CURSOR"] == "1" ? .system : .virtual)
             sim = nil
             #else
             fail("the real desktop is only available on macOS; use --sim")

@@ -174,6 +174,10 @@ public sealed class ConsoleConfig
         public int Port { get; set; }
         /// <summary>Ask before every action, not only the ones the gate flags (supervised / training mode).</summary>
         public bool ConfirmEveryAction { get; set; }
+        /// <summary>false (default): the agent has its own pointer (purple cursor) and the user's mouse stays where
+        /// they left it; true: real cursor events as before. See <see cref="PointerMode"/>.</summary>
+        public bool SystemCursor { get; set; }
+        [System.Text.Json.Serialization.JsonIgnore] public PointerMode PointerMode => PointerRules.Parse(SystemCursor);
     }
 
     public static readonly JsonSerializerOptions JsonOptions = new()

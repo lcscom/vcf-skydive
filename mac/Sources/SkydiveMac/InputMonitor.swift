@@ -1,5 +1,5 @@
-// Notices when the person uses the mouse or keyboard while the agent acts, so the agent can
-// step back ("moving the mouse takes back control", docs/LIVE.md §2.4). macOS only.
+// Notices when the person clicks, scrolls or types while the agent acts, so the agent can step
+// back (docs/LIVE.md §2.4). macOS only.
 #if os(macOS)
 import AppKit
 import CoreGraphics
@@ -9,24 +9,20 @@ import SkydiveKit
 /// executor's clicks and keystrokes, tagged with `AXDesktop.syntheticEventTag`) are ignored.
 /// Global monitors never see events aimed at this app, so using the HUD does not count.
 ///
-/// Reports `"mouse"` (button down, scroll, or a move of more than `moveThreshold` points) or
-/// `"keyboard"` (key down), at most once per `debounceMs`. Keyboard events need Accessibility
-/// permission, which the app already holds to drive other apps.
+/// Reports `"mouse"` (button down or scroll) or `"keyboard"` (key down), at most once per
+/// `debounceMs`. Just moving the mouse is not a takeover: the agent has its own pointer
+/// (`PointerMode.virtual`), so the user can move theirs while it works. Keyboard events need
+/// Accessibility permission, which the app already holds to drive other apps.
 ///
 /// Use from the main thread (NSEvent calls the handler there).
 public final class InputMonitor {
     public let debounceMs: UInt64
-    public let moveThreshold: Double
     private let onActivity: (String) -> Void
     private var monitor: Any?
-    /// Reference point for "the mouse moved": where it was at the last report or the last
-    /// executor move, so slow drift still adds up and our own moves never count.
-    private var anchor: CGPoint?
     private var lastReportMs: UInt64?
 
-    public init(debounceMs: UInt64 = 500, moveThreshold: Double = 8, onActivity: @escaping (String) -> Void) {
+    public init(debounceMs: UInt64 = 500, onActivity: @escaping (String) -> Void) {
         self.debounceMs = debounceMs
-        self.moveThreshold = moveThreshold
         self.onActivity = onActivity
     }
 
@@ -34,9 +30,8 @@ public final class InputMonitor {
 
     public func start() {
         guard monitor == nil else { return }
-        anchor = NSEvent.mouseLocation
         monitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown, .scrollWheel, .keyDown, .mouseMoved]
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .keyDown]
         ) { [weak self] event in
             self?.handle(event)
         }
@@ -50,18 +45,8 @@ public final class InputMonitor {
     deinit { stop() }
 
     private func handle(_ event: NSEvent) {
-        let synthetic = event.cgEvent?.getIntegerValueField(.eventSourceUserData) == AXDesktop.syntheticEventTag
-        if event.type == .mouseMoved {
-            let p = NSEvent.mouseLocation
-            if synthetic { anchor = p; return }
-            guard let a = anchor else { anchor = p; return }
-            guard hypot(p.x - a.x, p.y - a.y) > moveThreshold else { return }
-            anchor = p
-            report("mouse")
-            return
-        }
-        if synthetic { return }
-        if event.type == .keyDown { report("keyboard") } else { report("mouse") }
+        if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == AXDesktop.syntheticEventTag { return }
+        report(event.type == .keyDown ? "keyboard" : "mouse")
     }
 
     private func report(_ kind: String) {

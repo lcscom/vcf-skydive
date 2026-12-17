@@ -130,7 +130,8 @@
     "width": 460,
     "height": 760,
     "port": 0,
-    "confirmEveryAction": false
+    "confirmEveryAction": false,
+    "systemCursor": false
   },
   "endpoints": [
     {
