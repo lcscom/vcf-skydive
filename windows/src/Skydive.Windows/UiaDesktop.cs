@@ -588,7 +588,8 @@ public sealed class UiaDesktop : IDesktop, IDisposable
         }
         if (IsIconic(_observedHwnd)) ShowWindow(_observedHwnd, SW_RESTORE);
         bool preferMouse = x.InWeb || x.Role is "textfield" or "passwordfield" or "combobox" or "document";
-        if (preferMouse && VerifiedPoint(el, rect) is { } p)
+        string? coveredBy = null;
+        if (preferMouse && VerifiedPoint(el, rect, out coveredBy) is { } p)
         {
             if (InputInjector.UserButtonDown) return ActionOutcome.Failure(ButtonHeldError);
             RealClick(p);
@@ -596,14 +597,21 @@ public sealed class UiaDesktop : IDesktop, IDisposable
         }
         // Web content whose centre is covered (a modal dialog, a banner) is not clicked through accessibility
         // either: an operator could not click it, so the agent must deal with what is on top first.
+        // Options of an open list (a native <select> popup, an ARIA listbox) are on top by definition; where the
+        // hit test cannot prove it, the list's own selection pattern picks the option like a click would.
+        if (x.InWeb && x.Role == "listitem" && TryPattern<IUIAutomationSelectionItemPattern>(el, UiaIds.SelectionItem, sp => sp.Select()))
+        {
+            ShowAt(rect, PointerKind.Click);
+            return ActionOutcome.Success;
+        }
         if (x.InWeb && rect != null && rect[2] >= 1 && rect[3] >= 1)
-            return ActionOutcome.Failure($"{id} is covered by another element or window (a dialog may be open); observe and handle what is on top");
+            return ActionOutcome.Failure($"{id} is covered by {coveredBy ?? "another element or window"} (a dialog may be open); observe and handle what is on top");
         if (TryPatterns(el))
         {
             ShowAt(rect, PointerKind.Click); // no cursor moved: only the agent cursor shows where
             return ActionOutcome.Success;
         }
-        if (VerifiedPoint(el, rect) is { } q)
+        if (VerifiedPoint(el, rect, out _) is { } q)
         {
             if (InputInjector.UserButtonDown) return ActionOutcome.Failure(ButtonHeldError);
             RealClick(q);
@@ -640,8 +648,9 @@ public sealed class UiaDesktop : IDesktop, IDisposable
     /// <summary>Hides the console's own overlays (agent cursor, hint ring) at once, when a hit test lands on one.</summary>
     public Action? HideOverlays { get; set; }
 
-    private POINT? VerifiedPoint(IUIAutomationElement el, double[]? rect)
+    private POINT? VerifiedPoint(IUIAutomationElement el, double[]? rect, out string? coveredBy)
     {
+        coveredBy = null;
         if (rect == null || rect[2] < 1 || rect[3] < 1) return null;
         var p = new POINT((int)Math.Round(rect[0] + rect[2] / 2), (int)Math.Round(rect[1] + rect[3] / 2));
         var under = WindowFromPoint(p);
@@ -652,7 +661,11 @@ public sealed class UiaDesktop : IDesktop, IDisposable
             Thread.Sleep(30);
             under = WindowFromPoint(p);
         }
-        if (!OnTargetSurface(under)) return null;
+        if (!OnTargetSurface(under))
+        {
+            coveredBy = $"another window ({ClassNameOf(under)}, pid {ProcessIdOf(under)})";
+            return null;
+        }
         var uia = Uia();
         IUIAutomationElement? node;
         try { node = uia.ElementFromPoint(p); } catch (COMException) { return null; }
@@ -666,6 +679,7 @@ public sealed class UiaDesktop : IDesktop, IDisposable
             }
         }
         catch (COMException) { return null; }
+        var hit = node;
         for (int i = 0; i < 15 && node != null; i++)
         {
             try
@@ -675,7 +689,20 @@ public sealed class UiaDesktop : IDesktop, IDisposable
             }
             catch (COMException) { return null; }
         }
+        try
+        {
+            if (hit != null)
+                coveredBy = $"{RoleOf(UiaValues.Int(UiaValues.Current(hit, UiaIds.ControlType)), false)} \"{ElementBudget.Truncate(UiaValues.Str(UiaValues.Current(hit, UiaIds.Name)), 50)}\"";
+        }
+        catch (COMException) { }
         return null;
+    }
+
+    private static string ClassNameOf(IntPtr hwnd)
+    {
+        var buf = new char[128];
+        int n = GetClassName(hwnd, buf, buf.Length);
+        return n > 0 ? new string(buf, 0, n) : "?";
     }
 
     private static bool TryPattern<T>(IUIAutomationElement el, int patternId, Action<T> act) where T : class
