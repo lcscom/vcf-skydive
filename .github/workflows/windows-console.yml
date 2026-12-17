@@ -92,7 +92,7 @@ jobs:
         shell: powershell
         run: |
           $env:SKYDIVE_REPO = "${{ github.repository }}"
-          Get-Content -Raw windows/scripts/get.ps1 | Invoke-Expression
+          irm "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/windows/scripts/get.ps1" | iex
           $exe = Join-Path $env:ProgramFiles "SkydiveVCF\SkydiveVcf.exe"
           if (-not (Test-Path $exe)) { throw "not installed: $exe" }
           Write-Host "installed: $((Get-Item $exe).VersionInfo.ProductVersion)"
