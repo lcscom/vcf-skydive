@@ -22,11 +22,17 @@ function Install-SkydiveVcf {
     try {
         $zip = Join-Path $work "SkydiveVCF-win-x64.zip"
         Write-Host "내려받는 중: $base/SkydiveVCF-win-x64.zip"
-        Invoke-WebRequest "$base/SkydiveVCF-win-x64.zip" -OutFile $zip -UseBasicParsing
-        Invoke-WebRequest "$base/SkydiveVCF-win-x64.zip.sha256" -OutFile "$zip.sha256" -UseBasicParsing
-        $expected = ((Get-Content "$zip.sha256" -Raw).Trim() -split "\s+")[0].ToLower()
-        $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-        if ($expected -ne $actual) { throw "SHA-256 불일치 (받은 파일 $actual, 게시된 값 $expected) - 설치하지 않습니다" }
+        # A new build may be uploading right now (zip and hash a few seconds apart): try again before giving up.
+        for ($try = 1; $try -le 3; $try++) {
+            Invoke-WebRequest "$base/SkydiveVCF-win-x64.zip" -OutFile $zip -UseBasicParsing
+            Invoke-WebRequest "$base/SkydiveVCF-win-x64.zip.sha256" -OutFile "$zip.sha256" -UseBasicParsing
+            $expected = ((Get-Content "$zip.sha256" -Raw).Trim() -split "\s+")[0].ToLower()
+            $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+            if ($expected -eq $actual) { break }
+            if ($try -eq 3) { throw "SHA-256 불일치 (받은 파일 $actual, 게시된 값 $expected) - 설치하지 않습니다" }
+            Write-Host "새 빌드를 게시하는 중일 수 있어 30초 뒤 다시 받습니다..." -ForegroundColor Yellow
+            Start-Sleep -Seconds 30
+        }
         Write-Host "SHA-256 확인: $actual" -ForegroundColor DarkGray
 
         $pkg = Join-Path $work "pkg"
