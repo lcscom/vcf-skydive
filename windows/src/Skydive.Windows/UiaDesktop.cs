@@ -623,12 +623,26 @@ public sealed class UiaDesktop : IDesktop, IDisposable
     /// <summary>The centre of the element, if a real click there lands on the element itself (or something
     /// inside it): no other window on top, and the UIA hit test agrees. A coordinate click must never hit
     /// something the model did not choose.</summary>
+    /// <summary>The window under a point belongs to the target: its own top-level window, or a popup it owns in
+    /// the same process (a native &lt;select&gt; list, a context menu, a date picker are separate windows).</summary>
+    private bool OnTargetSurface(IntPtr under)
+    {
+        if (under == IntPtr.Zero) return false;
+        var root = GetAncestor(under, GA_ROOT);
+        var target = GetAncestor(_observedHwnd, GA_ROOT);
+        if (root == target) return true;
+        if (ProcessIdOf(root) != ProcessIdOf(target)) return false;
+        for (var o = GetWindow(root, GW_OWNER); o != IntPtr.Zero; o = GetWindow(o, GW_OWNER))
+            if (GetAncestor(o, GA_ROOT) == target) return true;
+        return false;
+    }
+
     private POINT? VerifiedPoint(IUIAutomationElement el, double[]? rect)
     {
         if (rect == null || rect[2] < 1 || rect[3] < 1) return null;
         var p = new POINT((int)Math.Round(rect[0] + rect[2] / 2), (int)Math.Round(rect[1] + rect[3] / 2));
         var under = WindowFromPoint(p);
-        if (under == IntPtr.Zero || GetAncestor(under, GA_ROOT) != GetAncestor(_observedHwnd, GA_ROOT)) return null;
+        if (!OnTargetSurface(under)) return null;
         var uia = Uia();
         IUIAutomationElement? node;
         try { node = uia.ElementFromPoint(p); } catch (COMException) { return null; }
@@ -768,8 +782,7 @@ public sealed class UiaDesktop : IDesktop, IDisposable
             GetWindowRect(_observedHwnd, out var wr);
             p = new POINT(wr.Left + wr.Width / 2, wr.Top + wr.Height / 2);
         }
-        var under = WindowFromPoint(p);
-        if (under == IntPtr.Zero || GetAncestor(under, GA_ROOT) != GetAncestor(_observedHwnd, GA_ROOT))
+        if (!OnTargetSurface(WindowFromPoint(p)))
             return ActionOutcome.Failure("another window covers that spot");
         if (InputInjector.UserButtonDown) return ActionOutcome.Failure(ButtonHeldError);
         OnPointer?.Invoke(new PointerEvent(PointerKind.Scroll, p.X, p.Y));

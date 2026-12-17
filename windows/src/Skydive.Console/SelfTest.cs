@@ -4,6 +4,7 @@ using System.Net;
 using System.Runtime.Versioning;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -320,6 +321,15 @@ public sealed class SelfTest
                 return (w.Count == 0, w.Count == 0 ? $"{_baseCfg.SourcePath}: 관리자만 수정 가능" : string.Join("; ", w));
             }, info: !_baseCfg.SourcePath.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), StringComparison.OrdinalIgnoreCase));
 
+        // ------------------------------------------------------------------ end-to-end scenarios
+        // The real agent core, a scripted model and the whole console (plans, gate, audit, evidence) against an
+        // NSX-like page: what an operator's change looks like, checked by what the page itself reports.
+        var agentExe = Environment.GetEnvironmentVariable("SKYDIVE_AGENT_PATH") is { Length: > 0 } ap ? ap : Path.Combine(baseDir, "skydive-agent.exe");
+        if (!File.Exists(agentExe))
+            await Step("시나리오: 실행 준비", () => Task.FromResult((false, "skydive-agent.exe가 없어 종단 시나리오를 건너뜁니다: " + agentExe)), info: true);
+        else
+            await RunScenariosAsync(cfg, baseDir, agentExe, platform, desk, audit, shots, Step, Saw);
+
         await Step("사내 LLM 연결", async () =>
         {
             var url = _baseCfg.Llm.BaseUrl.TrimEnd('/') + "/models";
@@ -342,6 +352,207 @@ public sealed class SelfTest
         audit.Write("selftest_end", ("failed", failed), ("checks", _checks.Count));
         return failed;
     }
+
+    private const string PlanCreate = "현재 상태: Segments 목록에 web-seg-01, db-seg-01, app-seg-01이 있고 web-seg-02는 없습니다\n" +
+        "1. NSX Manager > Networking > Segments · ADD SEGMENT\n2. Segment Name web-seg-02 · Connected Gateway T1-GW-01 · Transport Zone nsx-overlay-transportzone · Subnets 10.10.2.1/24\n" +
+        "3. SAVE → 계속 구성 여부 NO\n검증: 목록에서 web-seg-02 상태 Success\n되돌리기: web-seg-02 제거\n영향: 새 세그먼트, 기존 워크로드 영향 없음";
+    private const string PlanDelete = "현재 상태: web-seg-02 Success, 연결된 VM 없음\n1. Segments 목록 > web-seg-02 ⋮ > Delete\n2. 확인 대화상자 DELETE\n" +
+        "검증: 목록에 web-seg-02 없음\n되돌리기: 같은 설정으로 다시 만들기 (T1-GW-01, overlay, 10.10.2.1/24)\n영향: web-seg-02만";
+
+    public static ScriptedLlm NsxScenarios()
+    {
+        var S = (Func<string, string, bool, ScriptedLlm.Step>)((r, l, irr) => ScriptedLlm.Step.Click(r, l, irr));
+        return new ScriptedLlm { MaxWaits = 50 }
+            .Planner(goal => goal.Contains("생성") ? PlanCreate : goal.Contains("삭제") ? PlanDelete : null)
+            .Add(new("세그먼트 생성", s => s.Contains("목표: NSX에 web-seg-02 세그먼트 생성"), new[]
+            {
+                ScriptedLlm.Step.ClickIfPresent("button", "Cancel"),
+                S("button", "Add Segment", false),
+                ScriptedLlm.Step.WaitFor("textfield", "Segment Name"),
+                S("textfield", "Segment Name", false),
+                ScriptedLlm.Step.Type("web-seg-02"),
+                S("combobox", "Connected Gateway", false),
+                ScriptedLlm.Step.WaitFor("listitem", "T1-GW-01"),
+                S("listitem", "T1-GW-01", false),
+                S("combobox", "Transport Zone", false),
+                ScriptedLlm.Step.WaitFor("listitem", "nsx-overlay-transportzone"),
+                S("listitem", "nsx-overlay-transportzone", false),
+                S("textfield", "Subnets", false),
+                ScriptedLlm.Step.Type("10.10.2.1/24"),
+                ScriptedLlm.Step.Click("button", "Save", irreversible: true, exact: true),
+                ScriptedLlm.Step.WaitFor("button", "No", exact: true),
+                ScriptedLlm.Step.Click("button", "No", exact: true),
+                ScriptedLlm.Step.WaitFor("row", "web-seg-02&&Success"),
+                ScriptedLlm.Step.Done("web-seg-02를 만들었습니다. 검증: 세그먼트 목록에서 web-seg-02 상태 Success, Connected Gateway T1-GW-01"),
+            }))
+            .Add(new("세그먼트 삭제", s => s.Contains("web-seg-02") && s.Contains("삭제") && !s.Contains("생성"), new[]
+            {
+                ScriptedLlm.Step.ClickIfPresent("button", "Cancel"),
+                S("button", "Actions for web-seg-02", false),
+                ScriptedLlm.Step.WaitFor("menuitem", "Delete"),
+                S("menuitem", "Delete", false),
+                ScriptedLlm.Step.WaitFor("button", "Delete", exact: true),
+                ScriptedLlm.Step.Click("button", "Delete", irreversible: true, exact: true),
+                ScriptedLlm.Step.WaitGone("row", "web-seg-02"),
+                ScriptedLlm.Step.Done("web-seg-02를 삭제했습니다. 검증: 목록에 web-seg-02 없음"),
+            }))
+            .Add(new("Down 조회", s => s.Contains("Down"), new[]
+            {
+                S("textfield", "Filter by Name", false),
+                ScriptedLlm.Step.Type("db-seg\n"),
+                ScriptedLlm.Step.WaitFor("row", "db-seg-01&&Down"),
+                ScriptedLlm.Step.Done("Down 상태 세그먼트: db-seg-01 (T1-GW-02)"),
+            }));
+    }
+
+    private async Task RunScenariosAsync(ConsoleConfig cfg, string baseDir, string agentExe, WindowsPlatform platform, UiaDesktop desk,
+        AuditLog audit, ShotRecorder shots, Func<string, Func<Task<(bool Ok, string Detail)>>, bool, double[]?, Task> step, Func<string, int, bool> saw)
+    {
+        var llm = NsxScenarios();
+        await using var srv = await ScriptedLlmServer.StartAsync(llm);
+        var scfg = ConsoleConfig.Parse(JsonSerializer.Serialize(cfg, ConsoleConfig.JsonOptions));
+        scfg.Llm.BaseUrl = srv.BaseUrl;
+        scfg.Llm.Model = "scripted";
+        scfg.Operations.ApproverAuth = "id";          // no Windows logon prompt on an unattended run
+        scfg.Operations.RequireApprovalReason = true;
+        scfg.Operations.RequirePlan = true;
+        scfg.Operations.ChangeTicket.Required = true;
+        scfg.Operations.ChangeWindows = new();
+        scfg.Operations.ReadOnlyDefault = false;
+        var host = new ConsoleHost(scfg, baseDir, desk, audit, () => "selftest", agentExe, _log);
+        try { await RunScenarioStepsAsync(host, llm, srv, scfg, platform, desk, shots, step, saw); }
+        finally
+        {
+            host.Recorder = null; // the self-test keeps using its recorder
+            await host.DisposeAsync();
+            try { File.WriteAllLines(Path.Combine(_outDir, "scripted-llm-trace.txt"), llm.Trace); } catch (IOException) { }
+        }
+    }
+
+    private async Task RunScenarioStepsAsync(ConsoleHost host, ScriptedLlm llm, ScriptedLlmServer srv, ConsoleConfig scfg, WindowsPlatform platform,
+        UiaDesktop desk, ShotRecorder shots, Func<string, Func<Task<(bool Ok, string Detail)>>, bool, double[]?, Task> step, Func<string, int, bool> saw)
+    {
+        host.TargetInfo = _ => platform.TargetInfo();
+        host.Recorder = shots;
+        var (events, unsubscribe) = host.Subscribe();
+        string Trace() => string.Join(" / ", llm.Trace.TakeLast(6));
+
+        // Every gate confirmation is answered as an operator would: approve with a reason, a second approver for high risk.
+        var confirms = new List<JsonObject>();
+        async Task<JsonObject?> Until(Func<JsonObject, bool> pred, int ms)
+        {
+            using var cts = new CancellationTokenSource(ms);
+            try
+            {
+                while (true)
+                {
+                    var o = JsonNode.Parse(await events.ReadAsync(cts.Token))!.AsObject();
+                    var type = o["type"]?.GetValue<string>();
+                    if (type == "confirm" && o["mode"]?.GetValue<string>() == "gate")
+                    {
+                        confirms.Add(o);
+                        var id = o["id"]!.GetValue<string>();
+                        var fe = o["fourEyes"]?.GetValue<string>();
+                        _ = host.AnswerAsync(id, true, "셀프테스트 승인", fe != null ? "selftest.second" : null);
+                    }
+                    if (pred(o)) return o;
+                }
+            }
+            catch (OperationCanceledException) { return null; }
+        }
+        bool Is(JsonObject o, string type, string? state = null) => o["type"]?.GetValue<string>() == type && (state == null || o["state"]?.GetValue<string>() == state);
+
+        await step("시나리오: 코어·시험 LLM·NSX 화면 준비", async () =>
+        {
+            if (!await host.StartAgentAsync()) return (false, string.Join(" | ", host.Errors));
+            UiaDesktop.Launch(scfg.Apps.Launchers["VCF Browser"], $"http://127.0.0.1:{_port}/selftest/nsx");
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 30_000)
+            {
+                await Task.Delay(700);
+                await desk.WaitForSettleAsync(500);
+                var o = await desk.ObserveAsync();
+                if (o.Ui.Any(e => e.Role == "button" && e.Label.Contains("Add Segment", StringComparison.OrdinalIgnoreCase)) && o.Ui.Any(e => e.Role == "row" && e.Label.Contains("web-seg-01")))
+                    return (true, $"에이전트 PID {host.AgentPid} · 시험 LLM {srv.BaseUrl} · NSX 화면 요소 {o.Ui.Count}개");
+            }
+            return (false, "NSX 시험 화면을 읽지 못했습니다");
+        }, false, null);
+
+        await step("시나리오: 변경요청 번호 없이 변경 거부", async () =>
+        {
+            var err = host.RequestPlan("NSX에 web-seg-02 세그먼트 생성 (T1-GW-01, overlay, 10.10.2.1/24)");
+            if (err != null) return (false, err);
+            var plan = await Until(o => Is(o, "plan", "ready") || Is(o, "plan", "failed"), 60_000);
+            if (plan == null || !Is(plan, "plan", "ready")) return (false, "계획을 받지 못했습니다: " + plan?.ToJsonString() + " · " + Trace());
+            var refused = host.ApprovePlan(plan["id"]!.GetValue<string>(), "셀프테스트");
+            _pendingPlanId = plan["id"]!.GetValue<string>();
+            return (refused?.Contains("변경요청 번호") == true && !_events.Any(e => e.StartsWith("save:")),
+                $"계획 {_pendingPlanId} ({plan["steps"]}단계, 읽기 전용 작성) · 승인 거부: {refused}");
+        }, false, null);
+
+        await step("시나리오: 계획 승인 → 세그먼트 생성 (실제 클릭·드롭다운·select·모달)", async () =>
+        {
+            host.SetTicket("CHG0012345");
+            var err = host.ApprovePlan(_pendingPlanId ?? "", "CAB 승인 (셀프테스트)");
+            if (err != null) return (false, err);
+            var done = await Until(o => Is(o, "plan", "done"), 120_000);
+            var created = saw("created:web-seg-02|T1-GW-01|nsx-overlay-transportzone|10.10.2.1/24", 5000);
+            var gate = confirms.LastOrDefault();
+            return (done?["ok"]?.GetValue<bool>() == true && created && gate?["planId"]?.GetValue<string>() == _pendingPlanId,
+                (created ? "페이지: web-seg-02 생성됨 (T1-GW-01 · overlay · 10.10.2.1/24)" : "페이지에 생성 기록 없음") +
+                $" · 승인 카드 {confirms.Count}회 · 시험 LLM {llm.Calls}회 호출" + (done?["ok"]?.GetValue<bool>() == true ? "" : " · " + Trace()));
+        }, false, null);
+
+        await step("시나리오: 계획 없는 직접 변경은 거부", async () =>
+        {
+            int before = confirms.Count;
+            var err = host.Say("web-seg-02 세그먼트 바로 삭제해줘");
+            if (err != null) return (false, err);
+            var fin = await Until(o => Is(o, "finished"), 90_000);
+            bool deleted = _events.Any(e => e.StartsWith("delete:web-seg-02"));
+            return (fin != null && !deleted && confirms.Count == before,
+                deleted ? "계획 없이 삭제됨" : "삭제 안 됨 (정책: 승인된 계획 없이 변경 불가) · " + fin?["summary"]);
+        }, false, null);
+
+        await step("시나리오: 계획 승인 → 삭제 (2차 승인자)", async () =>
+        {
+            var err = host.RequestPlan("web-seg-02 세그먼트 삭제");
+            if (err != null) return (false, err);
+            var plan = await Until(o => Is(o, "plan", "ready") || Is(o, "plan", "failed"), 60_000);
+            if (plan == null || !Is(plan, "plan", "ready")) return (false, "계획 실패 · " + Trace());
+            int before = confirms.Count;
+            if (host.ApprovePlan(plan["id"]!.GetValue<string>(), "CAB 승인 (셀프테스트)") is { } e2) return (false, e2);
+            var done = await Until(o => Is(o, "plan", "done"), 120_000);
+            var deleted = saw("deleted:web-seg-02", 5000);
+            var fe = confirms.Skip(before).Any(c => c["fourEyes"]?.GetValue<string>() is { Length: > 0 });
+            return (done?["ok"]?.GetValue<bool>() == true && deleted && fe,
+                (deleted ? "페이지: web-seg-02 삭제됨" : "삭제 기록 없음") + (fe ? " · 고위험 2차 승인 거침" : " · 2차 승인 없음") + (done?["ok"]?.GetValue<bool>() == true ? "" : " · " + Trace()));
+        }, false, null);
+
+        await step("시나리오: 읽기 전용 조회 (필터 입력만 허용)", async () =>
+        {
+            host.SetReadOnly(true);
+            var err = host.Say("NSX에서 Down 상태인 세그먼트 알려줘");
+            if (err != null) return (false, err);
+            var fin = await Until(o => Is(o, "finished"), 90_000);
+            host.SetReadOnly(false);
+            var ok = fin?["ok"]?.GetValue<bool>() == true && saw("filter:db-seg", 3000);
+            return (ok, (fin?["summary"]?.GetValue<string>() ?? "결과 없음") + (ok ? "" : " · " + Trace()));
+        }, false, null);
+
+        await step("시나리오: 결과서·증적 패키지", async () =>
+        {
+            var md = await host.ReportMarkdownAsync() ?? "";
+            var ev = await host.BuildEvidenceAsync();
+            var chk = Evidence.Verify(ev.Path);
+            bool ok = chk.Ok && md.Contains("CHG0012345") && md.Contains("## 2.1 변경 계획") && md.Contains("selftest.second");
+            return (ok, $"결과서 {(md.Contains("## 2.1 변경 계획") ? "계획 2.1 포함" : "계획 없음")} · 증적 {(chk.Ok ? "검증 통과" : string.Join("; ", chk.Problems))} · {Path.GetFileName(ev.Path)}");
+        }, false, null);
+
+        unsubscribe();
+    }
+
+    private string? _pendingPlanId;
 
     private void WriteReports(DateTimeOffset started, string shotDir, int failed)
     {
@@ -381,6 +592,7 @@ public sealed class SelfTest
         b.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0));
         var app = b.Build();
         app.MapGet("/selftest/page", () => Results.Content(PageHtml(), "text/html; charset=utf-8"));
+        app.MapGet("/selftest/nsx", () => Results.Content(NsxTestPage.Html("/selftest/event?k=" + _pageToken), "text/html; charset=utf-8"));
         app.MapGet("/selftest/blocked", () => Results.Content("<!DOCTYPE html><html><head><title>Outside</title></head><body><h1>Outside page</h1><button onclick=\"fetch('/selftest/event?k=" + _pageToken + "&e=click:outside')\">Leave me</button></body></html>", "text/html; charset=utf-8"));
         app.MapGet("/selftest/event", (HttpRequest r) =>
         {

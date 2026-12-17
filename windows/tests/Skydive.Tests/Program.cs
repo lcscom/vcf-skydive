@@ -736,6 +736,85 @@ public static class Tests
         Cleanup(dir);
     }
 
+    public static void T_Scripted_Llm_Reads_The_Core_Prompt()
+    {
+        var llm = new ScriptedLlm { MaxWaits = 2 }
+            .Add(new("save", s => s.Contains("저장"), new[]
+            {
+                ScriptedLlm.Step.Click("button", "Add Segment"),
+                ScriptedLlm.Step.ClickIfPresent("button", "Dismiss"),
+                ScriptedLlm.Step.Type("web-seg-02"),
+                ScriptedLlm.Step.Click("button", "Save", irreversible: true),
+                ScriptedLlm.Step.WaitFor("row", "web-seg-02"),
+                ScriptedLlm.Step.Done("검증: web-seg-02 Success"),
+            }))
+            .Planner(goal => "현재 상태: x\n1. a\n2. b");
+        JsonNode Req(string user) => new JsonObject { ["messages"] = new JsonArray(new JsonObject { ["role"] = "system", ["content"] = "rules" }, new JsonObject { ["role"] = "user", ["content"] = user }) };
+        string screen = "<screen app=\"Edge\">[{\"id\":\"e1\",\"role\":\"button\",\"label\":\"Add Segment\"},{\"id\":\"e2\",\"role\":\"button\",\"label\":\"Save\"}]</screen>";
+        var said = "<said at=\"1s\">세그먼트 저장해줘</said>";
+        A.Contains(llm.Respond(Req(screen + said)), "\"target\":\"e1\"");
+        // Optional step skipped (no Dismiss on screen), so the next turn types.
+        A.Contains(llm.Respond(Req(screen + said + "<results>\ne1 {} -> ok\n</results>")), "\"action\":\"type\"");
+        var save = llm.Respond(Req(screen + said + "<results>\na -> ok\n</results><results>\nb -> ok\n</results>"));
+        A.Contains(save, "\"target\":\"e2\"");
+        A.Contains(save, "\"irreversible\":true");
+        // The click failed: the same step is tried again.
+        var all = screen + said + "<results>\na -> ok\n</results><results>\nb -> ok\n</results><results>\nc -> FAILED: covered\n</results>";
+        A.Contains(llm.Respond(Req(all)), "\"target\":\"e2\"");
+        // Saved; the new row arrives through <changes>, ids are found by label.
+        all += "<results>\nd -> ok\n</results>";
+        A.Contains(llm.Respond(Req(all)), "\"action\":\"wait\"");
+        all += "<changes app=\"Edge\">\n+ {\"id\":\"e9\",\"role\":\"row\",\"label\":\"web-seg-02 | T1-GW-01 | Success\"}\n- e1\n</changes>";
+        var done = llm.Respond(Req(all));
+        A.Contains(done, "\"action\":\"done\"");
+        A.Contains(done, "검증: web-seg-02 Success");
+        A.True(llm.Trace.Any(t => t.Contains("retry 1")), string.Join(" | ", llm.Trace));
+        // Plan mode and unknown commands.
+        A.Contains(llm.Respond(Req(screen + "<said at=\"2s\">[계획 모드: 조회만] 세그먼트 추가</said>")), "1. a");
+        A.Contains(llm.Respond(Req(screen + "<said at=\"3s\">아무거나</said>")), "시나리오가 없습니다");
+        // A step whose element never shows ends the goal as failed.
+        var w = new ScriptedLlm { MaxWaits = 1 }.Add(new("x", _ => true, new[] { ScriptedLlm.Step.Click("button", "Nope") }));
+        w.Respond(Req(screen + said));
+        A.Contains(w.Respond(Req(screen + said)), "실패: 단계 1");
+        var ui = ScriptedLlm.LiveUi(all);
+        A.Eq(2, ui.Count, "e1 removed, e9 added");
+        A.Eq(3, ScriptedLlm.SseFrames("{\"action\":\"done\"}\n").Count() - 1, "role, content, stop (+[DONE])");
+    }
+
+    public static async Task T_Scripted_Llm_Drives_The_Real_Core()
+    {
+        if (CoreEnv() is not { } env) throw new SkipException("needs the core binary");
+        var llm = new ScriptedLlm()
+            .Add(new("note", s => s.Contains("메모"), new[]
+            {
+                ScriptedLlm.Step.Click("textfield", "Note body"),
+                ScriptedLlm.Step.Type("시나리오 메모"),
+                ScriptedLlm.Step.Click("button", "Save", irreversible: true),
+                ScriptedLlm.Step.Done("저장했습니다. 검증: 상태 saved"),
+            }));
+        await using var srv = await Skydive.Console.ScriptedLlmServer.StartAsync(llm);
+        var root = RepoRoot();
+        var cfg = ConsoleConfig.Load(Path.Combine(root, "config", "console.json"));
+        cfg.Llm.BaseUrl = srv.BaseUrl;
+        var dir = Path.Combine(Path.GetTempPath(), "skydive-scripted-" + Guid.NewGuid().ToString("N")[..8]);
+        var audit = new AuditLog(dir);
+        var desk = new SimulatedDesktop();
+        var host = new Skydive.Console.ConsoleHost(cfg, root, desk, audit, () => "dummy", env.Agent, _ => { });
+        var (ev, _) = host.Subscribe();
+        A.True(await host.StartAgentAsync(), string.Join(" | ", host.Errors));
+        A.Eq(null, host.Say("메모에 시나리오 메모 쓰고 저장"));
+        var c = await Next(ev, "confirm");
+        A.Eq(null, host.Answer(c["id"]!.GetValue<string>(), true, "시험"));
+        var f = await Next(ev, "finished");
+        A.True(f["ok"]!.GetValue<bool>(), f.ToJsonString() + " | " + string.Join(" | ", llm.Trace));
+        A.Contains(f["summary"]!.GetValue<string>(), "검증:");
+        A.Eq(SimulatedDesktop.Status.Saved, desk.NoteStatus);
+        A.Eq("시나리오 메모", desk.Text);
+        await host.DisposeAsync();
+        audit.Dispose();
+        Cleanup(dir);
+    }
+
     public static async Task T_Host_Change_Window_Closed_Denies()
     {
         var (host, desk, audit, dir, ev) = await StartHost(c => c.Operations.ChangeWindows = new() { "Sun 02:00-03:00" });
