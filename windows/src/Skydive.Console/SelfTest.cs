@@ -442,6 +442,7 @@ public sealed class SelfTest
                 ScriptedLlm.Step.Click("tab", "VMs", exact: true),
                 ScriptedLlm.Step.WaitFor("textfield", "Filter", exact: true),
                 ScriptedLlm.Step.Click("textfield", "Filter", exact: true),
+                ScriptedLlm.Step.Key("ctrl+a"),            // the filter may still hold an earlier search
                 ScriptedLlm.Step.Type("app-vm-1231\n"),
                 ScriptedLlm.Step.WaitFor("link", "app-vm-1231", exact: true),
                 ScriptedLlm.Step.Click("link", "app-vm-1231", exact: true),
@@ -468,6 +469,7 @@ public sealed class SelfTest
                 ScriptedLlm.Step.Click("tab", "VMs", exact: true),
                 ScriptedLlm.Step.WaitFor("textfield", "Filter", exact: true),
                 ScriptedLlm.Step.Click("textfield", "Filter", exact: true),
+                ScriptedLlm.Step.Key("ctrl+a"),            // the filter may still hold an earlier search
                 ScriptedLlm.Step.Type("app-vm-1231\n"),
                 ScriptedLlm.Step.WaitFor("link", "app-vm-1231", exact: true),
                 ScriptedLlm.Step.Click("link", "app-vm-1231", exact: true),
