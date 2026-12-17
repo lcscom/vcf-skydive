@@ -376,7 +376,7 @@ public sealed class SelfTest
     public static ScriptedLlm NsxScenarios()
     {
         var S = (Func<string, string, bool, ScriptedLlm.Step>)((r, l, irr) => ScriptedLlm.Step.Click(r, l, irr));
-        return new ScriptedLlm { MaxWaits = 50 }
+        return new ScriptedLlm { MaxWaits = 40, WaitMs = 1000 }
             .Planner(goal => goal.Contains("생성") ? PlanCreate : goal.Contains("삭제") ? PlanDelete : null)
             .Add(new("세그먼트 생성", s => s.Contains("목표: NSX에 web-seg-02 세그먼트 생성"), new[]
             {

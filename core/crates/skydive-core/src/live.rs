@@ -38,6 +38,7 @@ Action grammar (exact field names):
 {"action":"key","keys":"cmd+s"}               keyboard shortcut, modifiers joined by +
 {"action":"scroll","target":"<element id>","dy":-5}
 {"action":"open_app","name":"<App name>"}
+{"action":"wait","ms":3000}                   only for a status that changes in the background (In Progress, Pending, Realizing): wait, then look again
 {"action":"done","summary":"<what was accomplished>"}
 {"action":"ask","question":"<question for the user>"}
 
@@ -55,6 +56,10 @@ Rules:
 
 const REPEAT_WARN: u32 = 2;
 const REPEAT_STOP: u32 = 4;
+/// Longest single wait the model may ask for, and how many wait-only turns a goal may spend (a slow
+/// background change such as an NSX segment realizing). Wait-only turns do not use the step budget.
+const MAX_WAIT_MS: u64 = 5_000;
+const MAX_WAIT_TURNS: u32 = 60;
 
 /// The append-only conversation: messages already sent, plus the events not sent yet.
 #[derive(Debug, Default)]
@@ -530,6 +535,7 @@ impl LiveAgent {
         let mut last_sig: Vec<String> = Vec::new();
         let mut repeats = 0u32;
         let mut observe_next: Option<bool> = None; // Some(settle) = observe before the next call
+        let mut wait_turns = 0u32;
         loop {
             if let Some(settle) = observe_next.take() {
                 if !self.observe(io, settle).await? {
@@ -587,7 +593,22 @@ impl LiveAgent {
             }
 
             match turn.end {
+                End::Continue if turn.wait_ms > 0 && turn.dispatched.is_empty() && turn.results.is_empty() => {
+                    // Only a wait: the screen is expected to change by itself. Pause, look again, and do not
+                    // count this turn against max_steps (the loop guard is the wait-turn limit instead).
+                    steps -= 1;
+                    wait_turns += 1;
+                    if wait_turns > MAX_WAIT_TURNS {
+                        let s = format!("gave up waiting: the screen did not reach the goal after {MAX_WAIT_TURNS} waits");
+                        self.end_goal(s.clone());
+                        finish(io, false, s, steps).await?;
+                        return Ok(ActOutcome::Idle);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(turn.wait_ms)).await;
+                    observe_next = Some(true);
+                }
                 End::Continue => {
+                    wait_turns = 0;
                     observe_next = Some(turn.changed_screen);
                     if !turn.sig.is_empty() && turn.sig == last_sig {
                         repeats += 1;
@@ -709,6 +730,7 @@ impl LiveAgent {
             sig: Vec::new(),
             results: Vec::new(),
             metrics_sent: false,
+            wait_ms: 0,
         };
         enum Ev {
             Host(Option<HostMsg>),
@@ -850,6 +872,7 @@ impl LiveAgent {
         let end = t.end();
         Ok(TurnResult {
             end,
+            wait_ms: t.wait_ms,
             dispatched: t.dispatched,
             sig: t.sig,
             results: t.results,
@@ -860,6 +883,8 @@ impl LiveAgent {
 
 struct TurnResult {
     end: End,
+    /// The longest wait the model asked for in this turn (capped at MAX_WAIT_MS).
+    wait_ms: u64,
     dispatched: Vec<String>,
     sig: Vec<String>,
     results: Vec<String>,
@@ -896,6 +921,7 @@ struct LiveTurn<'a> {
     sig: Vec<String>,
     results: Vec<String>,
     metrics_sent: bool,
+    wait_ms: u64,
 }
 
 fn ms(since: Instant) -> u64 {
@@ -961,8 +987,9 @@ impl LiveTurn<'_> {
             self.cancel_stream();
             return Ok(());
         }
-        if matches!(a.kind, ActionKind::Wait { .. }) {
-            // Waiting is the host's job in live mode (settle); keep it out of the pipeline.
+        if let ActionKind::Wait { ms } = a.kind {
+            // Not an action for the host: the act loop pauses after this turn (see MAX_WAIT_MS).
+            self.wait_ms = self.wait_ms.max(ms.clamp(200, MAX_WAIT_MS));
             return Ok(());
         }
         self.n += 1;
