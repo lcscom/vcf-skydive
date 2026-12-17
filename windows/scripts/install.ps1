@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Skydive VCF Console 설치 (관리자 PowerShell에서 실행).
 
@@ -59,4 +59,8 @@ $s.Save()
 
 Write-Host "`n설정 점검:" -ForegroundColor Cyan
 & (Join-Path $InstallDir "SkydiveVcf.exe") --check-config --config $cfg | Write-Host
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "  → 설치는 끝났습니다. 위 설정 오류는 console.json을 이 환경에 맞게 고치면 사라집니다 (처음 설치 직후에는 예시 주소라 정상)." -ForegroundColor Yellow
+    Write-Host "    notepad `"$cfg`"   고친 뒤:  & `"$InstallDir\SkydiveVcf.exe`" --check-config | Out-Host" -ForegroundColor Yellow
+}
 Write-Host "`n설치 완료. 시작 메뉴 'Skydive VCF Console'로 실행하고, 처음 실행 시 ⚙ 설정에서 LLM API 키를 등록하세요." -ForegroundColor Green

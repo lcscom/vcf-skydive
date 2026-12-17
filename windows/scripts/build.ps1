@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Skydive VCF Console 빌드·패키징 (Windows 빌드 PC, 인터넷 또는 사내 미러 필요).
 

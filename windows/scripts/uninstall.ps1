@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Skydive VCF Console 제거 (관리자 PowerShell). 감사 로그와 관리 설정은 -Purge를 줄 때만 지웁니다.
 #>
