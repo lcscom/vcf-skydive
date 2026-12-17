@@ -360,6 +360,26 @@ public sealed class SelfTest
                 $"해시 불일치 거부(exit {tampered.Code}) · 저장 exit {ok.Code} · maxSteps={back.Llm.MaxSteps} · 백업 {(backup ? "1개" : "없음")} · {ok.Result}");
         });
 
+        await Step("HUD 창 화면 안 배치", async () =>
+        {
+            // Edge may restore a minimised or off-screen placement from its profile: the console puts it back.
+            var page = "data:text/html;charset=utf-8," + Uri.EscapeDataString("<title>Skydive VCF Console</title><h1>hud</h1>");
+            var hud = new HudWindow();
+            if (!await hud.OpenAsync(browser, page, 460, 760, true, CancellationToken.None)) return (false, "HUD 창이 열리지 않았습니다");
+            var h = hud.Handle;
+            bool first = HudWindow.OnScreen(h);
+            Skydive.Windows.Interop.Native.SetWindowPos(h, IntPtr.Zero, 50000, 50000, 400, 600, 0x0040);   // pushed off-screen
+            Skydive.Windows.Interop.Native.ShowWindow(h, 6);                                               // and minimised
+            hud.BringToFront();
+            await Task.Delay(500);
+            bool back = HudWindow.OnScreen(h) && !Skydive.Windows.Interop.Native.IsIconic(h);
+            Skydive.Windows.Interop.Native.GetWindowRect(h, out var r);
+            HudWindow.CloseAll();
+            var sw = Stopwatch.StartNew();
+            while (HudWindow.Find() != null && sw.ElapsedMilliseconds < 10_000) await Task.Delay(200);
+            return (first && back, $"처음 화면 안 {(first ? "✓" : "✕")} · 화면 밖·최소화 후 복구 {(back ? "✓" : "✕")} · {r.Left},{r.Top} {r.Right - r.Left}×{r.Bottom - r.Top}");
+        });
+
         await Step("설정 창 열기·닫기", async () =>
         {
             // The settings window carries the HUD's title marker (never an agent target) and closes with the console.

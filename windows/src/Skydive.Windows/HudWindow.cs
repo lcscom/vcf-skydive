@@ -37,18 +37,51 @@ public sealed class HudWindow
         return candidates.Select(Environment.ExpandEnvironmentVariables).FirstOrDefault(File.Exists);
     }
 
+    private int _width = 460, _height = 760;
+    private bool _topmost = true;
+
+    /// <summary>Screen scale (1.0 at 96 DPI). This process is per-monitor DPI aware, so screen metrics are physical
+    /// pixels while Chromium's --window-size/--window-position are DIPs: positions must be converted, or at 150 %
+    /// scaling the HUD lands beyond the right edge (only its taskbar icon visible).</summary>
+    private static double Scale()
+    {
+        try { var dpi = GetDpiForSystem(); return dpi >= 96 ? dpi / 96.0 : 1.0; }
+        catch (EntryPointNotFoundException) { return 1.0; }
+    }
+
+    /// <summary>Bottom-right placement in physical pixels, inside the primary screen above the taskbar.</summary>
+    private static (int X, int Y, int W, int H) Placement(int width, int height)
+    {
+        double k = Scale();
+        int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+        int w = Math.Min((int)(Math.Max(360, width) * k), sw - 20), h = Math.Min((int)(Math.Max(480, height) * k), sh - (int)(60 * k));
+        int x = Math.Max(0, sw - w - (int)(16 * k)), y = Math.Max(0, sh - h - (int)(56 * k));
+        return (x, y, w, h);
+    }
+
+    /// <summary>Restores, moves onto the screen and raises a console window (Edge may restore a saved placement that
+    /// is minimised or off-screen, e.g. from another resolution or a remote desktop session).</summary>
+    public static void Show(IntPtr hwnd, int width, int height, bool topmost)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+        var (x, y, w, h) = Placement(width, height);
+        SetWindowPos(hwnd, topmost ? HWND_TOPMOST : IntPtr.Zero, x, y, w, h, SWP_SHOWWINDOW);
+        SetForegroundWindow(hwnd);
+    }
+
     /// <summary>Opens the HUD page in an app window and waits for it.</summary>
     public async Task<bool> OpenAsync(string browser, string url, int width, int height, bool topmost, CancellationToken ct)
     {
-        int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-        int w = Math.Clamp(width, 360, Math.Max(360, sw)), h = Math.Clamp(height, 480, Math.Max(480, sh - 40));
-        int x = Math.Max(0, sw - w - 16), y = Math.Max(0, sh - h - 56);
+        _width = width; _height = height; _topmost = topmost;
+        double k = Scale();
+        var (x, y, w, h) = Placement(width, height);
         var profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SkydiveVCF", "hud-profile");
         Directory.CreateDirectory(profile);
         var psi = new ProcessStartInfo(browser) { UseShellExecute = false };
         foreach (var a in new[]
                  {
-                     "--app=" + url, "--user-data-dir=" + profile, $"--window-size={w},{h}", $"--window-position={x},{y}",
+                     "--app=" + url, "--user-data-dir=" + profile, $"--window-size={(int)(w / k)},{(int)(h / k)}", $"--window-position={(int)(x / k)},{(int)(y / k)}",
                      "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions",
                      "--disable-features=Translate,msEdgeSidebarV2,msUndersideButton,EdgeCollections",
                  })
@@ -61,7 +94,9 @@ public sealed class HudWindow
             if (Find() is { } hwnd && hwnd != IntPtr.Zero)
             {
                 _hwnd = hwnd;
-                if (topmost) SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                // Place it ourselves (physical pixels) whatever Edge restored from the profile.
+                await Task.Delay(300, ct).ConfigureAwait(false);
+                Show(hwnd, width, height, topmost);
                 return true;
             }
         }
@@ -101,7 +136,18 @@ public sealed class HudWindow
     {
         if (Handle == IntPtr.Zero) return;
         if (IsIconic(_hwnd)) ShowWindow(_hwnd, SW_RESTORE);
+        if (!OnScreen(_hwnd)) Show(_hwnd, _width, _height, _topmost);
         SetForegroundWindow(_hwnd);
+    }
+
+    /// <summary>True when most of the window is on the virtual desktop.</summary>
+    public static bool OnScreen(IntPtr hwnd)
+    {
+        if (!GetWindowRect(hwnd, out var r)) return false;
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        int cx = (r.Left + r.Right) / 2, cy = (r.Top + r.Bottom) / 2;
+        return cx >= vx && cx < vx + vw && cy >= vy && cy < vy + vh;
     }
 
     public void Close()
@@ -125,7 +171,8 @@ public sealed class HudWindow
     /// A window that carries <see cref="TitleMarker"/> is the console's own: never an agent target.</summary>
     public static bool OpenAux(string browser, string url, int width, int height)
     {
-        int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+        double k = Scale();
+        int sw = (int)(GetSystemMetrics(SM_CXSCREEN) / k), sh = (int)(GetSystemMetrics(SM_CYSCREEN) / k);   // in DIPs, as Chromium expects
         int w = Math.Min(width, sw - 40), h = Math.Min(height, sh - 80);
         var profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SkydiveVCF", "hud-profile");
         var psi = new ProcessStartInfo(browser) { UseShellExecute = false };

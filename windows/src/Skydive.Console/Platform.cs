@@ -201,7 +201,8 @@ public sealed class WindowsPlatform : IPlatform
     public static bool BringExistingHudToFront()
     {
         if (HudWindow.Find() is not { } h || h == IntPtr.Zero) return false;
-        Skydive.Windows.Interop.Native.SetForegroundWindow(h);
+        // Restored and put back on the screen: a HUD that is minimised or off-screen is why people start it again.
+        HudWindow.Show(h, 460, 760, true);
         return true;
     }
 
