@@ -587,6 +587,7 @@ public sealed class UiaDesktop : IDesktop, IDisposable
             rect = UiaValues.Rect(UiaValues.Current(el, UiaIds.BoundingRectangle));
         }
         if (IsIconic(_observedHwnd)) ShowWindow(_observedHwnd, SW_RESTORE);
+        if (x.Role == "treeitem" && rect is { Length: 4 }) rect = OwnRow(el, rect);
         bool preferMouse = x.InWeb || x.Role is "textfield" or "passwordfield" or "combobox" or "document";
         string? coveredBy = null;
         if (preferMouse && VerifiedPoint(el, rect, out coveredBy) is { } p)
@@ -643,6 +644,22 @@ public sealed class UiaDesktop : IDesktop, IDisposable
         for (var o = GetWindow(root, GW_OWNER); o != IntPtr.Zero; o = GetWindow(o, GW_OWNER))
             if (GetAncestor(o, GA_ROOT) == target) return true;
         return false;
+    }
+
+    /// <summary>An expanded tree node's box holds its children too (vSphere's inventory tree, Clarity trees): its
+    /// centre is a child node. The node itself is its own row, the band of its first child (the label) — found on
+    /// a real desktop when clicking "Cluster-01" selected an ESXi host under it.</summary>
+    private double[] OwnRow(IUIAutomationElement el, double[] rect)
+    {
+        if (rect[3] <= 40) return rect;
+        try
+        {
+            if (_walker?.GetFirstChildElement(el) is { } first && UiaValues.Rect(UiaValues.Current(first, UiaIds.BoundingRectangle)) is { } c
+                && c[3] >= 1 && c[3] < rect[3] * 0.8 && c[1] >= rect[1] - 1 && c[1] + c[3] <= rect[1] + rect[3] + 1)
+                return new[] { rect[0], c[1], rect[2], c[3] };
+        }
+        catch (COMException) { }
+        return new[] { rect[0], rect[1], rect[2], Math.Min(rect[3], 24) };
     }
 
     /// <summary>Hides the console's own overlays (agent cursor, hint ring) at once, when a hit test lands on one.</summary>

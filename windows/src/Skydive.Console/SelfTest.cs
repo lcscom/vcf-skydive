@@ -431,7 +431,7 @@ public sealed class SelfTest
                 ScriptedLlm.Step.WaitFor("tab", "VMs"),
                 ScriptedLlm.Step.Click("tab", "VMs", exact: true),
                 ScriptedLlm.Step.WaitFor("table", "Virtual Machines"),
-                ScriptedLlm.Step.ScrollUntil("link", "web-vm-0120", "table", "Virtual Machines", 10),
+                ScriptedLlm.Step.ScrollUntil("link", "web-vm-0120", "table", "Virtual Machines", 3),
                 ScriptedLlm.Step.Done("web-vm-0120: Powered On (가상 스크롤 목록을 내려서 찾음)"),
             }))
             .Add(new("스냅샷 생성", s => s.Contains("목표: app-vm-1231 스냅샷 생성"), new[]
@@ -651,7 +651,8 @@ public sealed class SelfTest
             var fin = await Until(o => Is(o, "finished"), 120_000);
             host.SetReadOnly(false);
             var scrolls = llm.Trace.Count(t => t.Contains("scroll table"));
-            return (fin?["ok"]?.GetValue<bool>() == true, (fin?["summary"]?.GetValue<string>() ?? "결과 없음") + $" · 스크롤 {scrolls}회" + (fin?["ok"]?.GetValue<bool>() == true ? "" : " · " + Trace()));
+            bool found = fin?["ok"]?.GetValue<bool>() == true && fin["summary"]?.GetValue<string>()?.StartsWith("실패") != true;
+            return (found && scrolls >= 3, (fin?["summary"]?.GetValue<string>() ?? "결과 없음") + $" · 스크롤 {scrolls}회" + (found ? "" : " · " + Trace()));
         }, false, null);
 
         await step("시나리오: 계획 승인 → 스냅샷 (트리·필터·ACTIONS·마법사·작업 완료 대기·iframe)", async () =>

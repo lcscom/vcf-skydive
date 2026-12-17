@@ -122,6 +122,7 @@ public interface IUIAutomationElementArray
 public interface IUIAutomationTreeWalker
 {
     IUIAutomationElement GetParentElement(IUIAutomationElement element);    // 1
+    IUIAutomationElement? GetFirstChildElement(IUIAutomationElement element); // 2
 }
 
 [ComImport, Guid("fb377fbe-8ea6-46d5-9c73-6499642d3059"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

@@ -274,6 +274,9 @@ struct Said {
 }
 
 pub struct LiveAgent {
+    /// The latest observation showed a change (not "(no change)"): repeated scrolling that keeps
+    /// revealing new content is progress, not a loop.
+    last_obs_changed: bool,
     llm: LlmClient,
     pub timeline: Timeline,
     pub screen: ScreenModel,
@@ -310,6 +313,7 @@ impl LiveAgent {
             },
             screen: ScreenModel::default(),
             seq: 0,
+            last_obs_changed: false,
             started: Instant::now(),
             said: Vec::new(),
             deferred: VecDeque::new(),
@@ -471,6 +475,7 @@ impl LiveAgent {
                 }) if s == seq => {
                     let region = regions.as_deref().and_then(union);
                     let mut text = self.screen.update(&app, ui, region);
+                    self.last_obs_changed = !text.contains("(no change)");
                     if let Some(n) = note.filter(|n| !n.is_empty()) {
                         text.push_str(&format!("\n<note>{}</note>", plain(&n)));
                     }
@@ -610,7 +615,10 @@ impl LiveAgent {
                 End::Continue => {
                     wait_turns = 0;
                     observe_next = Some(turn.changed_screen);
-                    if !turn.sig.is_empty() && turn.sig == last_sig {
+                    // Scrolling a long (virtualized) list repeats the same action while new rows keep
+                    // appearing: that is progress. Anything else, or a scroll that changes nothing, is a loop.
+                    let scrolling = turn.sig.iter().all(|s| s.contains("\"action\":\"scroll\""));
+                    if !turn.sig.is_empty() && turn.sig == last_sig && !(scrolling && self.last_obs_changed) {
                         repeats += 1;
                     } else {
                         repeats = 0;
