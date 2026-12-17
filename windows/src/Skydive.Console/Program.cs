@@ -300,6 +300,7 @@ void ConfigureApp(WebApplication app)
         changeWindow = host.ChangeWindowText,
         ticket = host.Ticket,
         execMode = host.ExecMode,
+        loginRequired = host.LoginRequired,
         ticketRequired = cfg.Operations.ChangeTicket.Required,
         ticketLabel = cfg.Operations.ChangeTicket.Label,
         requirePlan = cfg.Operations.RequirePlan,
@@ -424,7 +425,7 @@ void ConfigureApp(WebApplication app)
             ["ready"] = host.AgentState is "idle" or "paused" or "acting",
             ["agent_state"] = host.AgentState, ["model"] = host.Model, ["console_busy"] = !host.IsIdle,
             ["current_job"] = jobs?.Current?.Id, ["target_app"] = app2, ["target_url"] = url2,
-            ["read_only_mode"] = host.ReadOnly, ["change_window_open"] = host.ChangeWindowOpen, ["change_window"] = host.ChangeWindowText,
+            ["read_only_mode"] = host.ReadOnly, ["login_required"] = host.LoginRequired, ["change_window_open"] = host.ChangeWindowOpen, ["change_window"] = host.ChangeWindowText,
             ["ticket"] = host.Ticket, ["ticket_required"] = cfg.Operations.ChangeTicket.Required, ["plan_required"] = cfg.Operations.RequirePlan,
             ["allow_changes"] = cc.AllowChanges, ["allow_plans"] = cc.AllowPlans, ["screenshots"] = cc.Screenshots,
             ["allowed_hosts"] = new JsonArray(cfg.BrowserAllowlist().Patterns.Select(x => (JsonNode)JsonValue.Create(x)!).ToArray()),
@@ -480,6 +481,11 @@ void ConfigureApp(WebApplication app)
         return md == null ? Results.NotFound(new { error = "감사 로그가 꺼져 있습니다" }) : Results.Text(host.Redact(md), "text/markdown; charset=utf-8");
     });
 
+    app.MapPost("/api/login/resume", async () =>
+    {
+        var err = await host.ResumeAfterLoginAsync();
+        return err == null ? Results.Ok() : Results.BadRequest(new { error = err });
+    });
     app.MapPost("/api/execmode", async (HttpRequest r) =>
     {
         var err = host.SetExecMode((await Body(r))["mode"]?.GetValue<string>() ?? "");

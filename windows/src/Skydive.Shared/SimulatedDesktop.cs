@@ -37,7 +37,21 @@ public sealed class SimulatedDesktop : IDesktop
 
     public Task<ulong> WaitForSettleAsync(ulong maxMs, CancellationToken ct = default) => Task.FromResult(0UL);
 
-    public List<Element> Elements() => FrontApp == "Notes" ? NotesElements() : BrowserElements();
+    /// <summary>Show a sign-in form instead of the app (a console session that expired).</summary>
+    public bool LoginScreen { get; set; }
+    /// <summary>Expire the session after this many performed actions (tests); 0 = never.</summary>
+    public int ExpireAfterActions { get; set; }
+    private int _performed;
+
+    public List<Element> Elements() => LoginScreen ? LoginElements() : FrontApp == "Notes" ? NotesElements() : BrowserElements();
+
+    private static List<Element> LoginElements() => new()
+    {
+        new("e90", "window", "Sign in", Frame: new double[] { 0, 0, 600, 400 }),
+        new("e91", "textfield", "User name", "administrator@vsphere.local", new double[] { 20, 60, 300, 28 }),
+        new("e92", "passwordfield", "Password", Frame: new double[] { 20, 100, 300, 28 }),
+        new("e93", "button", "Log in", Frame: new double[] { 20, 140, 100, 32 }),
+    };
 
     private List<Element> NotesElements() => new()
     {
@@ -71,6 +85,8 @@ public sealed class SimulatedDesktop : IDesktop
         {
             if (a.Kind == "open_app") return Task.FromResult(OpenApp(a.Name ?? ""));
             if (a.Kind is "wait" or "done" or "ask") return Task.FromResult(ActionOutcome.Success);
+            if (LoginScreen) return Task.FromResult(ActionOutcome.Failure("the sign-in form is on screen"));
+            if (ExpireAfterActions > 0 && ++_performed >= ExpireAfterActions) { ExpireAfterActions = 0; _performed = 0; LoginScreen = true; return Task.FromResult(ActionOutcome.Success); }
             return Task.FromResult(FrontApp == "Notes" ? PerformNotes(a) : PerformBrowser(a));
         }
     }

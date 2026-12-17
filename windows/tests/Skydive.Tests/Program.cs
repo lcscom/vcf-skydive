@@ -983,6 +983,77 @@ public static class Tests
         Cleanup(dir);
     }
 
+    public static async Task T_Host_Session_Expiry_Pauses_And_Resumes()
+    {
+        if (CoreEnv() is not { } env) throw new SkipException("needs the core binary");
+        // A scripted model, so the run after sign-in is deterministic: steps already done are skipped by what is on screen.
+        var llm = new ScriptedLlm().Add(new("browse", s => s.Contains("Sources"), new[]
+        {
+            ScriptedLlm.Step.ClickIfPresent("link", "mac"),
+            ScriptedLlm.Step.Click("link", "Sources"),
+            ScriptedLlm.Step.Done("열었습니다"),
+        }));
+        await using var srv = await Skydive.Console.ScriptedLlmServer.StartAsync(llm);
+        var cfg = ConsoleConfig.Load(Path.Combine(RepoRoot(), "config", "console.json"));
+        cfg.Llm.BaseUrl = srv.BaseUrl;
+        cfg.Integrations.ClaudeCode.Enabled = true;
+        var dir = Path.Combine(Path.GetTempPath(), "skydive-login-" + Guid.NewGuid().ToString("N")[..8]);
+        var audit = new AuditLog(dir);
+        var desk = new SimulatedDesktop();
+        desk.PerformAsync(AgentAction.OpenApp("Browser")).Wait();
+        var host = new Skydive.Console.ConsoleHost(cfg, RepoRoot(), desk, audit, () => "dummy", env.Agent, _ => { });
+        var (ev, _) = host.Subscribe();
+        A.True(await host.StartAgentAsync(), string.Join(" | ", host.Errors));
+        using var jobs = new Skydive.Console.JobManager(host, cfg, audit);
+        desk.ExpireAfterActions = 2;           // the console session expires in the middle of the goal
+        var (job, jerr) = jobs.Create("mac 폴더 열고 Sources 열어줘", "inspect", "/mac/Sources", 120, false);
+        A.Eq(null, jerr);
+        var login = await Next(ev, "login", 20000);
+        A.Eq("required", login["state"]!.GetValue<string>());
+        A.True(host.LoginRequired);
+        for (int i = 0; i < 40 && jobs.Get(job!.Id)!.State != "awaiting_login"; i++) await Task.Delay(100);
+        A.Eq("awaiting_login", jobs.Get(job!.Id)!.State, "the Claude Code job waits for the sign-in");
+        A.Contains(jobs.Describe(jobs.Get(job.Id)!)["next"]!.GetValue<string>(), "로그인");
+        string? early = null;
+        for (int i = 0; i < 20; i++) { early = await host.ResumeAfterLoginAsync(); if (early?.Contains("멈추는 중") != true) break; await Task.Delay(200); }
+        A.Contains(early!, "아직 로그인 화면");
+        desk.LoginScreen = false;              // the operator signs in
+        A.Eq(null, await host.ResumeAfterLoginAsync());
+        A.False(host.LoginRequired);
+        var done = await jobs.WaitAsync(job.Id, 30);
+        A.Eq("completed", done!.State, jobs.Describe(done).ToJsonString() + " | " + string.Join(" / ", llm.Trace));
+        A.Eq(true, done.Verified, done.Evidence ?? "");
+        A.Eq("/mac/Sources", desk.CurrentPath);
+        var log = ReadAudit(audit);
+        A.Contains(log, "\"type\":\"login_required\"");
+        A.Contains(log, "\"type\":\"login_resumed\"");
+        A.Contains(log, "[로그인 후 이어서]");
+        A.Contains(await host.ResumeAfterLoginAsync() ?? "", "멈춘 작업이 없습니다");
+        await host.DisposeAsync();
+        audit.Dispose();
+        Cleanup(dir);
+    }
+
+    public static void T_Scripted_Llm_Scrolls_Until_Found()
+    {
+        var llm = new ScriptedLlm { MaxWaits = 3 }.Add(new("find", _ => true, new[]
+        {
+            ScriptedLlm.Step.ScrollUntil("link", "web-vm-0120", "table", "Virtual Machines", 10),
+            ScriptedLlm.Step.Done("found"),
+        }));
+        JsonNode Req(string user) => new JsonObject { ["messages"] = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = user }) };
+        var screen = "<screen app=\"Edge\">[{\"id\":\"e1\",\"role\":\"table\",\"label\":\"Virtual Machines\"},{\"id\":\"e2\",\"role\":\"link\",\"label\":\"web-vm-0005\"}]</screen><said at=\"1s\">찾아줘</said>";
+        var r1 = llm.Respond(Req(screen));
+        A.Contains(r1, "\"action\":\"scroll\"");
+        A.Contains(r1, "\"target\":\"e1\"");
+        A.Contains(r1, "\"dy\":10");
+        var r2 = llm.Respond(Req(screen + "<changes app=\"Edge\">\n+ {\"id\":\"e9\",\"role\":\"link\",\"label\":\"web-vm-0120\"}\n</changes>"));
+        A.Contains(r2, "\"summary\":\"found\"");
+        var never = new ScriptedLlm { MaxWaits = 2 }.Add(new("x", _ => true, new[] { ScriptedLlm.Step.ScrollUntil("link", "nope", "table", "Virtual Machines", 5) }));
+        for (int i = 0; i < 2; i++) never.Respond(Req(screen));
+        A.Contains(never.Respond(Req(screen)), "실패: 단계 1");
+    }
+
     public static async Task T_Host_Change_Window_Closed_Denies()
     {
         var (host, desk, audit, dir, ev) = await StartHost(c => c.Operations.ChangeWindows = new() { "Sun 02:00-03:00" });

@@ -13,8 +13,12 @@ namespace Skydive;
 public sealed class ScriptedLlm
 {
     public sealed record Step(string Kind, string? Role = null, string? Label = null, string? Text = null, string? Keys = null,
-        bool Irreversible = false, string? Summary = null, int Dy = 0, int Ms = 0, bool Exact = false, bool Optional = false)
+        bool Irreversible = false, string? Summary = null, int Dy = 0, int Ms = 0, bool Exact = false, bool Optional = false,
+        string? ContainerRole = null, string? ContainerLabel = null)
     {
+        /// <summary>Scroll a container (a virtualized grid) until an element with this role and label exists.</summary>
+        public static Step ScrollUntil(string role, string label, string containerRole, string containerLabel, int dy) =>
+            new("scroll_until", role, label, Dy: dy, ContainerRole: containerRole, ContainerLabel: containerLabel);
         public static Step Click(string role, string label, bool irreversible = false, bool exact = false) => new("click", role, label, Irreversible: irreversible, Exact: exact);
         /// <summary>Click when present; skip when not (a dialog that may or may not appear).</summary>
         public static Step ClickIfPresent(string role, string label) => new("click", role, label, Optional: true);
@@ -37,7 +41,7 @@ public sealed class ScriptedLlm
     private Func<string, string?>? _planner;
     private string? _said;
     private Scenario? _current;
-    private int _index, _lastEmitted = -1, _retries, _waits, _resultsSeen;
+    private int _index, _lastEmitted = -1, _retries, _waits, _resultsSeen, _scrolls;
     public int MaxWaits { get; set; } = 40;
     public int WaitMs { get; set; } = 400;
     public int MaxRetries { get; set; } = 3;
@@ -61,7 +65,7 @@ public sealed class ScriptedLlm
             if (said != _said)
             {
                 _said = said;
-                _index = 0; _lastEmitted = -1; _retries = 0; _waits = 0;
+                _index = 0; _lastEmitted = -1; _retries = 0; _waits = 0; _scrolls = 0;
                 _resultsSeen = Count(text, "<results>");
                 if (said.Contains("[계획 모드", StringComparison.Ordinal))
                 {
@@ -109,6 +113,15 @@ public sealed class ScriptedLlm
                     case "wait_gone":
                         if (Find(ui, step) == null) { _index++; _waits = 0; continue; }
                         return Wait(step);
+                    case "scroll_until":
+                    {
+                        if (Find(ui, step) != null) { _index++; _scrolls = 0; continue; }
+                        var box = Find(ui, new Step("x", step.ContainerRole, step.ContainerLabel));
+                        if (box == null) return Wait(step);
+                        if (++_scrolls > MaxWaits) return Line(Done($"단계 {_index + 1}: 스크롤해도 {step.Role} \"{step.Label}\"이(가) 나오지 않았습니다", ok: false));
+                        Log($"step {_index + 1}: scroll {box.Role} \"{Short(box.Label, 40)}\" dy={step.Dy} looking for \"{step.Label}\" ({_scrolls})");
+                        return Line(new JsonObject { ["action"] = "scroll", ["target"] = box.Id, ["dy"] = step.Dy });
+                    }
                     case "type":
                         return Emit(new JsonObject { ["action"] = "type", ["text"] = step.Text });
                     case "key":

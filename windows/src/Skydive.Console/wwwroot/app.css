@@ -334,3 +334,8 @@ a.btn { text-decoration: none; color: inherit; }
 .quick.bad b { color: var(--danger); }
 .confirm-zoom { margin: 6px 12px 0; border-radius: 8px; overflow: hidden; border: 1px solid rgba(255,107,94,.35); background: #000; cursor: zoom-in; }
 .confirm-zoom img { display: block; width: 100%; max-height: 180px; object-fit: contain; }
+
+/* ---------- session expired ---------- */
+.login-card { margin: 8px 12px 0; padding: 10px 12px; border-radius: 10px; border: 1px solid rgba(242,201,76,.5); background: var(--warn-bg); color: #fbeab0; font-size: 12.5px; display: flex; flex-direction: column; gap: 6px; flex: none; }
+.login-card b { display: block; color: #fde68a; }
+.login-card .muted { color: #e7d9a6; }

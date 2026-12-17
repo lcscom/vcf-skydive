@@ -34,6 +34,8 @@ public sealed class SelfTest
     private readonly ConcurrentQueue<string> _events = new();
     private readonly List<Check> _checks = new();
     private readonly string _pageToken = Guid.NewGuid().ToString("N")[..12];
+    private volatile bool _vcExpired;
+    private readonly ConcurrentDictionary<string, ConcurrentQueue<string>> _vcSnapshots = new();
     private int _port;
 
     /// <summary>One line per step as it happens (CI prints it even when the run is cut short).</summary>
@@ -382,7 +384,7 @@ public sealed class SelfTest
     {
         var S = (Func<string, string, bool, ScriptedLlm.Step>)((r, l, irr) => ScriptedLlm.Step.Click(r, l, irr));
         return new ScriptedLlm { MaxWaits = 40, WaitMs = 1000 }
-            .Planner(goal => goal.Contains("생성") ? PlanCreate : goal.Contains("삭제") ? PlanDelete : null)
+            .Planner(goal => goal.Contains("스냅샷") ? PlanSnapshot : goal.Contains("생성") ? PlanCreate : goal.Contains("삭제") ? PlanDelete : null)
             .Add(new("세그먼트 생성", s => s.Contains("목표: NSX에 web-seg-02 세그먼트 생성"), new[]
             {
                 ScriptedLlm.Step.ClickIfPresent("button", "Cancel"),
@@ -421,8 +423,74 @@ public sealed class SelfTest
                 ScriptedLlm.Step.Type("db-seg\n"),
                 ScriptedLlm.Step.WaitFor("row", "db-seg-01&&Down"),
                 ScriptedLlm.Step.Done("Down 상태 세그먼트: db-seg-01 (T1-GW-02)"),
+            }))
+            // ---- vSphere Client: tree, tabs, virtual scrolling, ACTIONS menu, wizard, Recent Tasks, iframe
+            .Add(new("VM 스크롤로 찾기", s => s.Contains("web-vm-0120"), new[]
+            {
+                S("treeitem", "Cluster-01", false),
+                ScriptedLlm.Step.WaitFor("tab", "VMs"),
+                ScriptedLlm.Step.Click("tab", "VMs", exact: true),
+                ScriptedLlm.Step.WaitFor("table", "Virtual Machines"),
+                ScriptedLlm.Step.ScrollUntil("link", "web-vm-0120", "table", "Virtual Machines", 10),
+                ScriptedLlm.Step.Done("web-vm-0120: Powered On (가상 스크롤 목록을 내려서 찾음)"),
+            }))
+            .Add(new("스냅샷 생성", s => s.Contains("목표: app-vm-1231 스냅샷 생성"), new[]
+            {
+                ScriptedLlm.Step.ClickIfPresent("button", "Cancel"),
+                S("treeitem", "Cluster-01", false),
+                ScriptedLlm.Step.WaitFor("tab", "VMs"),
+                ScriptedLlm.Step.Click("tab", "VMs", exact: true),
+                ScriptedLlm.Step.WaitFor("textfield", "Filter", exact: true),
+                ScriptedLlm.Step.Click("textfield", "Filter", exact: true),
+                ScriptedLlm.Step.Type("app-vm-1231\n"),
+                ScriptedLlm.Step.WaitFor("link", "app-vm-1231", exact: true),
+                ScriptedLlm.Step.Click("link", "app-vm-1231", exact: true),
+                ScriptedLlm.Step.WaitFor("button", "Actions", exact: true),
+                ScriptedLlm.Step.Click("button", "Actions", exact: true),
+                ScriptedLlm.Step.WaitFor("menuitem", "Take Snapshot"),
+                S("menuitem", "Take Snapshot", false),
+                ScriptedLlm.Step.WaitFor("textfield", "Name", exact: true),
+                ScriptedLlm.Step.Click("textfield", "Name", exact: true),
+                ScriptedLlm.Step.Type("pre-patch-CHG0012345"),
+                ScriptedLlm.Step.Click("button", "Next", exact: true),
+                ScriptedLlm.Step.WaitFor("checkbox", "Include virtual machine"),
+                S("checkbox", "Include virtual machine", false),
+                ScriptedLlm.Step.Click("button", "Finish", irreversible: true, exact: true),
+                ScriptedLlm.Step.WaitFor("row", "Create virtual machine snapshot&&app-vm-1231&&Completed"),
+                ScriptedLlm.Step.Click("tab", "Snapshots", exact: true),
+                ScriptedLlm.Step.WaitFor("listitem", "pre-patch-CHG0012345"),
+                ScriptedLlm.Step.Done("app-vm-1231 스냅샷 pre-patch-CHG0012345를 만들었습니다. 검증: Recent Tasks Completed, Snapshots 탭에 pre-patch-CHG0012345"),
+            }))
+            .Add(new("스냅샷 목록 조회", s => s.Contains("app-vm-1231 스냅샷 목록"), new[]
+            {
+                S("treeitem", "Cluster-01", false),
+                ScriptedLlm.Step.WaitFor("tab", "VMs"),
+                ScriptedLlm.Step.Click("tab", "VMs", exact: true),
+                ScriptedLlm.Step.WaitFor("textfield", "Filter", exact: true),
+                ScriptedLlm.Step.Click("textfield", "Filter", exact: true),
+                ScriptedLlm.Step.Type("app-vm-1231\n"),
+                ScriptedLlm.Step.WaitFor("link", "app-vm-1231", exact: true),
+                ScriptedLlm.Step.Click("link", "app-vm-1231", exact: true),
+                ScriptedLlm.Step.WaitFor("tab", "Snapshots"),
+                ScriptedLlm.Step.Click("tab", "Snapshots", exact: true),
+                ScriptedLlm.Step.WaitFor("listitem", "pre-patch-CHG0012345"),
+                ScriptedLlm.Step.Done("app-vm-1231 스냅샷: pre-patch-CHG0012345"),
             }));
     }
+
+    /// <summary>A heavy page (an alarm list with 800 rows of 4 cells and links): the observation must stay fast and
+    /// inside the element budget, page content first.</summary>
+    private static string BigPage()
+    {
+        var sb = new StringBuilder("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Alarms (self-test big page)</title></head><body><h1>Triggered Alarms</h1><input aria-label=\"Filter alarms\"><table role=\"grid\" aria-label=\"Alarms\"><tr><th>Object</th><th>Alarm</th><th>Severity</th><th>Time</th></tr>");
+        for (int i = 1; i <= 800; i++)
+            sb.Append($"<tr><td><a href=\"#\">esx-{i:0000}.vcf.local</a></td><td>Host connection lost</td><td>{(i % 3 == 0 ? "Critical" : "Warning")}</td><td>2026-12-17 0{i % 10}:{i % 60:00}</td></tr>");
+        return sb.Append("</table></body></html>").ToString();
+    }
+
+    private const string PlanSnapshot = "현재 상태: app-vm-1231 Powered On, 스냅샷 없음\n1. vSphere Client > Hosts and Clusters > Cluster-01 > VMs · app-vm-1231 필터\n" +
+        "2. app-vm-1231 > ACTIONS > Take Snapshot · Name pre-patch-CHG0012345 · 메모리 포함\n3. Recent Tasks에서 완료 대기\n" +
+        "검증: Snapshots 탭에 pre-patch-CHG0012345\n되돌리기: 스냅샷 삭제\n영향: 스냅샷 생성 중 짧은 I/O 지연";
 
     private async Task RunScenariosAsync(ConsoleConfig cfg, string baseDir, string agentExe, WindowsPlatform platform, UiaDesktop desk,
         AuditLog audit, ShotRecorder shots, Func<string, Func<Task<(bool Ok, string Detail)>>, bool, double[]?, Task> step, Func<string, int, bool> saw)
@@ -559,6 +627,89 @@ public sealed class SelfTest
             return (ok, (fin?["summary"]?.GetValue<string>() ?? "결과 없음") + (ok ? "" : " · " + Trace()));
         }, false, null);
 
+        // ---------------- vSphere Client
+        await step("시나리오: vSphere Client 화면 열기", async () =>
+        {
+            UiaDesktop.Launch(scfg.Apps.Launchers["VCF Browser"], $"http://127.0.0.1:{_port}/selftest/vc");
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 30_000)
+            {
+                await Task.Delay(700);
+                await desk.WaitForSettleAsync(500);
+                var o = await desk.ObserveAsync();
+                if (o.Ui.Any(e => e.Role == "treeitem" && e.Label.Contains("Cluster-01")))
+                    return (true, $"요소 {o.Ui.Count}개 · 트리 항목 {o.Ui.Count(e => e.Role == "treeitem")}개");
+            }
+            return (false, "vSphere 시험 화면을 읽지 못했습니다");
+        }, false, null);
+
+        await step("시나리오: 가상 스크롤 목록에서 VM 찾기 (읽기 전용)", async () =>
+        {
+            host.SetReadOnly(true);
+            var err = host.Say("Cluster-01의 VM 목록에서 web-vm-0120 상태 알려줘");
+            if (err != null) return (false, err);
+            var fin = await Until(o => Is(o, "finished"), 120_000);
+            host.SetReadOnly(false);
+            var scrolls = llm.Trace.Count(t => t.Contains("scroll table"));
+            return (fin?["ok"]?.GetValue<bool>() == true, (fin?["summary"]?.GetValue<string>() ?? "결과 없음") + $" · 스크롤 {scrolls}회" + (fin?["ok"]?.GetValue<bool>() == true ? "" : " · " + Trace()));
+        }, false, null);
+
+        await step("시나리오: 계획 승인 → 스냅샷 (트리·필터·ACTIONS·마법사·작업 완료 대기·iframe)", async () =>
+        {
+            var err = host.RequestPlan("app-vm-1231 스냅샷 생성 (패치 전, 메모리 포함)");
+            if (err != null) return (false, err);
+            var plan = await Until(o => Is(o, "plan", "ready") || Is(o, "plan", "failed"), 60_000);
+            if (plan == null || !Is(plan, "plan", "ready")) return (false, "계획 실패 · " + Trace());
+            if (host.ApprovePlan(plan["id"]!.GetValue<string>(), "CAB 승인 (셀프테스트)") is { } e2) return (false, e2);
+            var done = await Until(o => Is(o, "plan", "done"), 150_000);
+            var made = saw("snapshot:done:app-vm-1231|pre-patch-CHG0012345", 5000);
+            var memory = _events.Any(e => e.StartsWith("snapshot:start:app-vm-1231|pre-patch-CHG0012345|memory=true"));
+            return (done?["ok"]?.GetValue<bool>() == true && made && memory,
+                (made ? "페이지: 스냅샷 생성 완료" : "스냅샷 기록 없음") + (memory ? " (메모리 포함)" : "") + (done?["ok"]?.GetValue<bool>() == true ? " · 작업 완료 대기·iframe 확인" : " · " + Trace()));
+        }, false, null);
+
+        await step("시나리오: 작업 중 세션 만료 → 정지 → 로그인 후 이어서", async () =>
+        {
+            int opened = _events.Count(e => e == "vm:app-vm-1231");
+            host.SetReadOnly(true);
+            var err = host.Say("app-vm-1231 스냅샷 목록 보여줘");
+            if (err != null) return (false, err);
+            // The session expires as soon as the VM opens (the page swaps itself for the login form).
+            var sw = Stopwatch.StartNew();
+            while (_events.Count(e => e == "vm:app-vm-1231") <= opened && sw.ElapsedMilliseconds < 60_000) await Task.Delay(100);
+            _vcExpired = true;
+            var login = await Until(o => Is(o, "login", "required"), 60_000);
+            if (login == null) { _vcExpired = false; host.SetReadOnly(false); return (false, "로그인 화면을 알아채지 못했습니다 · " + Trace()); }
+            var still = await host.ResumeAfterLoginAsync();     // refused: still on the login form
+            _vcExpired = false;                                // the operator signs in
+            await Task.Delay(1500);
+            string? resumed = null;
+            for (int i = 0; i < 10 && (resumed = await host.ResumeAfterLoginAsync()) != null; i++) await Task.Delay(500);
+            var fin = await Until(o => Is(o, "finished") && o["summary"]?.GetValue<string>()?.Contains("pre-patch") == true, 120_000);
+            host.SetReadOnly(false);
+            return (still?.Contains("로그인 화면") == true && resumed == null && fin?["ok"]?.GetValue<bool>() == true,
+                $"감지: {login["app"]} · 로그인 전 재개 거부: {(still != null ? "예" : "아니오")} · 재개 후: {fin?["summary"] ?? resumed ?? "결과 없음"}");
+        }, false, null);
+
+        await step("대형 화면 관측 (요소 수천 개)", async () =>
+        {
+            UiaDesktop.Launch(scfg.Apps.Launchers["VCF Browser"], $"http://127.0.0.1:{_port}/selftest/big");
+            Observation? o = null;
+            var wait = Stopwatch.StartNew();
+            while (wait.ElapsedMilliseconds < 30_000)
+            {
+                await Task.Delay(800);
+                o = await desk.ObserveAsync();
+                if (o.Ui.Any(e => e.Label.Contains("esx-0001"))) break;
+            }
+            if (o == null || !o.Ui.Any(e => e.Label.Contains("esx-0001"))) return (false, "대형 화면을 읽지 못했습니다");
+            var times = new List<long>();
+            for (int i = 0; i < 3; i++) { var sw = Stopwatch.StartNew(); o = await desk.ObserveAsync(); times.Add(sw.ElapsedMilliseconds); }
+            var max = scfg.Ui.MaxElements;
+            bool ok = times.Average() < 4000 && o!.Ui.Count <= max + 20 && o.Ui.Any(e => e.Role is "row" or "link");
+            return (ok, $"관측 {string.Join("/", times)} ms · 요소 {o!.Ui.Count}개 (상한 {max}) · {o.Note}");
+        }, false, null);
+
         await step("시나리오: 결과서·증적 패키지", async () =>
         {
             var md = await host.ReportMarkdownAsync() ?? "";
@@ -612,6 +763,21 @@ public sealed class SelfTest
         var app = b.Build();
         app.MapGet("/selftest/page", () => Results.Content(PageHtml(), "text/html; charset=utf-8"));
         app.MapGet("/selftest/nsx", () => Results.Content(NsxTestPage.Html("/selftest/event?k=" + _pageToken), "text/html; charset=utf-8"));
+        app.MapGet("/selftest/big", () => Results.Content(BigPage(), "text/html; charset=utf-8"));
+        app.MapGet("/selftest/vc", () => Results.Content(VcTestPage.Html(_pageToken), "text/html; charset=utf-8"));
+        app.MapGet("/selftest/vc/session", (HttpRequest r) => r.Query["k"] != _pageToken ? Results.StatusCode(403) : Results.Text(_vcExpired ? "expired" : "ok"));
+        app.MapGet("/selftest/vc/snapshot", (HttpRequest r) =>
+        {
+            if (r.Query["k"] != _pageToken) return Results.StatusCode(403);
+            _vcSnapshots.GetOrAdd(r.Query["vm"].ToString(), _ => new ConcurrentQueue<string>()).Enqueue(r.Query["name"].ToString());
+            return Results.Ok();
+        });
+        app.MapGet("/selftest/vc/snapshots", (HttpRequest r) =>
+        {
+            if (r.Query["k"] != _pageToken) return Results.StatusCode(403);
+            var vm = r.Query["vm"].ToString();
+            return Results.Content(VcTestPage.SnapshotsFrame(vm, _vcSnapshots.TryGetValue(vm, out var q) ? q.ToArray() : Array.Empty<string>()), "text/html; charset=utf-8");
+        });
         app.MapGet("/selftest/blocked", () => Results.Content("<!DOCTYPE html><html><head><title>Outside</title></head><body><h1>Outside page</h1><button onclick=\"fetch('/selftest/event?k=" + _pageToken + "&e=click:outside')\">Leave me</button></body></html>", "text/html; charset=utf-8"));
         app.MapGet("/selftest/event", (HttpRequest r) =>
         {

@@ -194,6 +194,11 @@ public sealed class JobManager : IDisposable
                         j.State = "running";
                         Publish(j);
                         break;
+                    case "login":
+                        // The console session expired: the goal was paused, the job waits for the operator to sign in.
+                        if (o["state"]?.GetValue<string>() == "required") { j.State = "awaiting_login"; Publish(j); }
+                        else if (j.State == "awaiting_login") { j.State = "running"; Publish(j); }
+                        break;
                     case "plan":
                         var st = o["state"]?.GetValue<string>();
                         if (st == "ready")
@@ -210,6 +215,8 @@ public sealed class JobManager : IDisposable
                         else if (st == "done")
                             await FinishWithVerifyAsync(j, o["ok"]?.GetValue<bool>() == true, j.Summary ?? "계획을 실행했습니다", null).ConfigureAwait(false);
                         break;
+                    case "finished" when j.State == "awaiting_login":
+                        break; // the paused goal; the job goes on after sign-in
                     case "finished":
                         var ok = o["ok"]?.GetValue<bool>() == true;
                         var summary = o["summary"]?.GetValue<string>() ?? "";
@@ -291,6 +298,7 @@ public sealed class JobManager : IDisposable
         "queued" => "콘솔이 다른 작업 중이거나 운영자가 사용 중입니다. skydive_result로 계속 기다리세요.",
         "running" => "실행 중입니다. skydive_result(job_id)로 계속 기다리세요.",
         "awaiting_approval" => "되돌릴 수 없을 수 있는 동작이라 운영자가 HUD에서 승인할 때까지 기다립니다. 직접 승인할 방법은 없습니다. 운영자에게 HUD를 확인해 달라고 하세요.",
+        "awaiting_login" => "콘솔 세션이 만료되어 로그인 화면이 떴습니다. 운영자가 직접 로그인하고 HUD에서 '이어서 계속'을 누르면 같은 작업이 이어집니다. 사용자에게 알리고 skydive_result로 기다리세요. 비밀번호는 절대 다루지 마세요.",
         "plan_closed" => "운영자가 계획을 닫았습니다. 수정 요청이면 새 계획이 곧 작성됩니다.",
         "plan_ready" => "변경 계획이 작성되어 운영자의 HUD 승인을 기다립니다. 계획(plan)을 사용자에게 보여 주고, 승인되면 같은 job이 실행을 이어 갑니다.",
         "completed" when j.Verified == false => "완료로 끝났지만 expected_text가 화면에 없습니다. skydive_observe로 화면을 확인한 뒤 판단하세요. 그냥 다시 실행하지 마세요.",

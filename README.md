@@ -23,7 +23,7 @@ Windows 호스트와 금융권 내부망에 맞춘 정책·승인·감사 계층
 ```powershell
 # 인터넷이 되는 Windows 빌드 PC (Rust stable MSVC, .NET 8 SDK)
 powershell -ExecutionPolicy Bypass -File .\windows\scripts\build.ps1
-# → windows\dist\SkydiveVCF-0.9.0-win-x64.zip 을 내부망 PC로 반입
+# → windows\dist\SkydiveVCF-0.10.0-win-x64.zip 을 내부망 PC로 반입
 
 # 내부망 PC (관리자 PowerShell)
 .\scripts\install.ps1

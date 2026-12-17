@@ -200,6 +200,9 @@
       case "plan":
         onPlan(ev);
         break;
+      case "login":
+        showLogin(ev.state === "required", ev.goal);
+        break;
       case "quick": {
         const q = el("div", "quick" + (ev.ok ? "" : " bad"));
         q.appendChild(el("b", null, ev.ok ? "✓ " : "✕ "));
@@ -440,6 +443,13 @@
     finally { b.disabled = false; b.textContent = "증적 패키지 만들기"; }
   }
 
+  function showLogin(on, goal) {
+    $("login-card").classList.toggle("hidden", !on);
+    $("login-goal").textContent = on && goal ? ` · 멈춘 작업: ${goal}` : "";
+    $("login-err").textContent = "";
+    if (!on) add(el("div", "sys", "로그인 확인 — 멈췄던 작업을 이어서 합니다"));
+  }
+
   function applyMode(m) {
     mode = Object.assign(mode, m);
     renderCr();
@@ -600,6 +610,7 @@
       sl.appendChild(cc);
     }
     applyMode(status);
+    if (status.loginRequired && $("login-card").classList.contains("hidden")) showLogin(true, "");
     if (status.pendingPlan && (!pendingPlan || pendingPlan.id !== status.pendingPlan.id))
       onPlan(Object.assign({ state: "ready", needReason: status.requireReason, ticketRequired: status.ticketRequired, ticketLabel: status.ticketLabel }, status.pendingPlan));
     renderQueue(status.queue || [], status.queuePaused);
@@ -643,6 +654,7 @@
   $("btn-run").onclick = run;
   $("btn-queue").onclick = enqueue;
   $("btn-plan").onclick = requestPlan;
+  $("btn-login-resume").onclick = () => api("/api/login/resume", {}).catch((e) => { $("login-err").textContent = e.message; });
   document.querySelectorAll("#execmode button").forEach((b) => {
     b.onclick = async () => {
       try { await api("/api/execmode", { mode: b.dataset.mode }); mode.execMode = b.dataset.mode; applyMode({}); add(el("div", "sys", { run: "실행 방식: 실행", rehearse: "실행 방식: 🧪 리허설 — 단계를 정하고 대상만 표시합니다 (입력 보내지 않음)", guide: "실행 방식: 🧭 안내 — 눌러야 할 곳을 가리키고 설명합니다" }[b.dataset.mode])); }

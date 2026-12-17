@@ -43,6 +43,11 @@
   </div>
 
   <div class="banner hidden" id="banner"></div>
+  <div class="login-card hidden" id="login-card" role="alert">
+    <div><b>🔐 콘솔 세션이 만료되었습니다</b><span id="login-goal"></span></div>
+    <div class="muted">대상 콘솔 창에서 직접 로그인한 뒤 누르세요. 에이전트는 비밀번호를 다루지 않습니다.</div>
+    <div class="row-btns"><button class="btn run" id="btn-login-resume">이어서 계속</button><span class="confirm-err" id="login-err"></span></div>
+  </div>
 
   <nav class="consoles" id="consoles" aria-label="콘솔 바로 열기"></nav>
 

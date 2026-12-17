@@ -83,6 +83,14 @@ Windows 호스트(UI Automation·SendInput)와 금융권 내부망에 맞춘 정
 - **실기 종단 시나리오 (v0.9)**: `--selftest`가 NSX 세그먼트 화면을 본뜬 시험 콘솔(인라인 추가, 커스텀 드롭다운, 기본 select, 확인 모달,
   비동기 상태, ⋮ 메뉴, 삭제 확인)에서 실제 코어와 시나리오형 시험 LLM으로 CR 없이 거부 → 계획 승인 → 생성 → 계획 없는 직접 변경 거부 →
   2차 승인 삭제 → 읽기 전용 조회 → 결과서·증적 검증까지 실제 Edge를 조작해 확인합니다(페이지가 직접 보고한 결과로 판정).
+- **세션 만료 처리 (v0.10)**: 작업 도중 로그인 화면(암호 칸)이 새로 나타나면 콘솔 세션 만료로 보고 즉시 멈추고, HUD에 🔐 카드와 감사 기록
+  (`login_required`)을 남깁니다. 운영자가 직접 로그인한 뒤 **이어서 계속**을 누르면(아직 로그인 화면이면 거부) 같은 작업을 현재 화면부터 이어 갑니다
+  (승인된 계획 실행·계획 작성 중이었다면 그 상태로). Claude Code 작업은 그동안 `awaiting_login` 상태로 기다립니다.
+- **백그라운드 상태 대기 (v0.10, 코어)**: NSX 실현·vCenter 작업·SDDC/Fleet 워크플로처럼 스스로 바뀌는 상태는 `wait`로 실제로 기다리며,
+  기다린 턴은 단계 수(`llm.maxSteps`)에 넣지 않고 따로 60회로 제한합니다.
+- **vSphere Client 실기 시나리오 (v0.10)**: `--selftest`가 vSphere Client를 본뜬 화면(인벤토리 트리, 탭, VM 1,500대 가상 스크롤 그리드,
+  ACTIONS 메뉴, 2단계 스냅샷 마법사, Recent Tasks 진행률, iframe 스냅샷 목록, 세션 만료 로그인 화면)에서 스크롤로 VM 찾기, 계획 승인 스냅샷 생성,
+  작업 중 세션 만료 → 정지 → 로그인 후 이어서를 실제 Edge로 확인하고, 요소 수천 개 화면의 관측 시간과 요소 상한도 잽니다.
 - **음성(선택)**: 사내 Whisper 호환 엔드포인트(`/audio/transcriptions`)를 지정하면 🎤 버튼이 생깁니다.
   녹음을 시작하는 순간 에이전트가 화면을 미리 읽어 둡니다(warm-up).
 
@@ -147,7 +155,7 @@ Windows 단축키 허용목록·민감 앱 목록, `alt+left`/`f5` 화면 전환
 ```powershell
 cd open-skydive\windows
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
-# → windows\dist\SkydiveVCF-0.9.0-win-x64.zip (+ SHA256)
+# → windows\dist\SkydiveVCF-0.10.0-win-x64.zip (+ SHA256)
 ```
 
 - 테스트(코어 + C# 단위 + 실제 코어·mock LLM 통합)를 먼저 돌리고, 콘솔을 self-contained 단일 파일로 게시합니다.
@@ -175,7 +183,7 @@ zip과 SHA256 값을 반출·반입 절차에 따라 내부망으로 옮깁니�
 ## 설치 (내부망 PC, 관리자 PowerShell)
 
 ```powershell
-Expand-Archive SkydiveVCF-0.9.0-win-x64.zip C:\Temp\SkydiveVCF
+Expand-Archive SkydiveVCF-0.10.0-win-x64.zip C:\Temp\SkydiveVCF
 cd C:\Temp\SkydiveVCF
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 notepad $env:ProgramData\SkydiveVCF\console.json      # llm.baseUrl, allowedHosts, endpoints 수정

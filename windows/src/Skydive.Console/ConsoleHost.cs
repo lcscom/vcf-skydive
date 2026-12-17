@@ -21,6 +21,8 @@ public sealed class TrackingDesktop : IDesktop
     public string? LastActionShot { get; private set; }
     /// <summary>Host rules checked before every action (read-only mode, watchdog); a reason refuses it.</summary>
     public Func<AgentAction, Element?, string?>? Policy { get; set; }
+    /// <summary>Every observation, after it is recorded (session-expiry detection).</summary>
+    public Action<Observation>? Observed { get; set; }
     /// <summary>Answers an action instead of the desktop (rehearsal and guide modes): non-null = not performed.</summary>
     public Func<AgentAction, Element?, ActionOutcome?>? Intercept { get; set; }
     /// <summary>The element of the latest click: the field a following "type" goes into.</summary>
@@ -39,6 +41,7 @@ public sealed class TrackingDesktop : IDesktop
         _last = o.Ui.GroupBy(e => e.Id).ToDictionary(g => g.Key, g => g.First());
         Masks = o.Ui.Where(e => e.Role == "passwordfield" && e.Frame is { Length: 4 }).Select(e => e.Frame!).ToList();
         LastObserveShot = Recorder?.Shot("observe", o.App, null, Masks);
+        Observed?.Invoke(o);
         return o;
     }
 
@@ -140,6 +143,68 @@ public sealed class ConsoleHost : IAsyncDisposable
         _audit?.Write(ExecMode == "guide" ? "guided_action" : "rehearsed_action", ("action", what), ("target", Target(target)));
         Publish("log", new JsonObject { ["level"] = "info", ["message"] = (ExecMode == "guide" ? "🧭 안내: " : "🧪 리허설(실행 안 함): ") + a.Describe() + (target != null ? $" → {target.Role} “{ElementBudget.Truncate(target.Label, 60)}”" : "") });
         return ActionOutcome.Success;
+    }
+
+    // ------------------------------------------------------------------ session expiry: pause, sign in, continue
+    private sealed record GoalRecord(string Text, string? Shown, string? Source, bool ForceReadOnly, GoalKind Kind, ChangeControl.Plan? Plan);
+    private GoalRecord? _lastGoal;
+    private volatile bool _loginPaused;
+    private GoalRecord? _pausedGoal;
+    private bool _goalSawLogin;
+    private int _goalObservations;
+    public bool LoginRequired => _loginPaused;
+
+    /// <summary>A sign-in form appearing in the middle of a goal (it was not there when the goal started) means the
+    /// console session expired: stop, tell the operator, keep the goal to continue after they sign in.
+    /// The agent never types passwords, so it could not go on anyway.</summary>
+    private void OnObserved(Observation o)
+    {
+        bool login = o.Ui.Any(e => e.Role == "passwordfield");
+        bool running;
+        lock (_lock) running = _goalRunning;
+        if (!running) return;
+        if (++_goalObservations == 1) { _goalSawLogin = login; return; }
+        if (!login || _goalSawLogin || _loginPaused) return;
+        _loginPaused = true;
+        _pausedGoal = _lastGoal is { } lg ? lg with { Plan = _runningPlan ?? lg.Plan } : null;
+        var (app, url) = TargetInfo?.Invoke(null) ?? (o.App, null);
+        _audit?.Write("login_required", ("app", app ?? o.App), ("url", url), ("goal", _pausedGoal?.Shown ?? _pausedGoal?.Text), ("shot", Shot("login", "session expired")));
+        Publish("login", new JsonObject { ["state"] = "required", ["app"] = app ?? o.App, ["url"] = url, ["goal"] = _pausedGoal?.Shown ?? _pausedGoal?.Text });
+        Publish("log", new JsonObject { ["level"] = "warn", ["message"] = "🔐 로그인 화면이 나타나 작업을 멈췄습니다 (세션 만료). 로그인한 뒤 '이어서 계속'을 누르세요." });
+        OnAttention?.Invoke();
+        try { _session?.UserActivity("login_required"); } catch (Exception) { }
+    }
+
+    /// <summary>After the operator signed in again: continue the goal that was paused (from the current screen).</summary>
+    public async Task<string?> ResumeAfterLoginAsync()
+    {
+        if (!_loginPaused || _pausedGoal is not { } g) return "로그인 때문에 멈춘 작업이 없습니다";
+        lock (_lock) if (_goalRunning) return "아직 작업이 멈추는 중입니다. 잠시 뒤 다시 누르세요";
+        var o = await _desktop.ObserveAsync().ConfigureAwait(false);
+        if (o.Ui.Any(e => e.Role == "passwordfield")) return "아직 로그인 화면입니다. 콘솔에 로그인한 뒤 누르세요";
+        _loginPaused = false;
+        _pausedGoal = null;
+        _audit?.Write("login_resumed", ("goal", g.Shown ?? g.Text));
+        Publish("login", new JsonObject { ["state"] = "resumed" });
+        const string again = "[로그인 후 이어서: 세션이 만료되어 멈췄던 작업입니다. 이미 끝난 단계는 화면을 보고 건너뛰고, 남은 단계만 하세요.] ";
+        lock (_cmdLock)
+        {
+            _goalSource = g.Source;
+            _goalForceReadOnly = g.ForceReadOnly;
+            if (g.Kind == GoalKind.ExecutingPlan && g.Plan is { } plan)
+            {
+                _runningPlan = plan;
+                _goalKind = GoalKind.ExecutingPlan;
+                return SayLocked(again + ChangeControl.ExecuteApproved(plan, _ticket), shown: $"[로그인 후 이어서 · 계획 실행 {plan.Id}] {plan.Goal}");
+            }
+            if (g.Kind == GoalKind.Planning && _planGoal is { } goal)
+            {
+                _goalKind = GoalKind.Planning;
+                return SayLocked(ChangeControl.PlanRequest(goal), shown: "[로그인 후 이어서 · 계획] " + goal);
+            }
+            _goalKind = GoalKind.Normal;
+            return SayLocked(again + (g.Shown ?? g.Text), shown: "[로그인 후 이어서] " + (g.Shown ?? g.Text));
+        }
     }
 
     // ------------------------------------------------------------------ change control (CR number, plans)
@@ -291,6 +356,7 @@ public sealed class ConsoleHost : IAsyncDisposable
     {
         var kind = _goalKind;
         _goalKind = GoalKind.Normal;
+        if (_loginPaused && kind is GoalKind.Planning or GoalKind.ExecutingPlan) return; // continues after sign-in
         if (kind == GoalKind.Planning && _planGoal is { } goal)
         {
             var problem = ChangeControl.PlanProblem(ok, summary);
@@ -435,6 +501,7 @@ public sealed class ConsoleHost : IAsyncDisposable
         if (cfg.Ui.ConfirmEveryAction) _desktop.Supervise = SuperviseAsync;
         _desktop.Policy = ActionPolicy;
         _desktop.Intercept = InterceptAction;
+        _desktop.Observed = OnObserved;
         _windows = new ChangeWindows(cfg.Operations.ChangeWindows);
         _redactor = new Redactor(cfg.Audit.RedactPatterns.Count > 0 ? cfg.Audit.RedactPatterns : Redactor.DefaultPatterns);
         if (audit != null) audit.Redact = _redactor.Apply;
@@ -555,6 +622,9 @@ public sealed class ConsoleHost : IAsyncDisposable
         if (_session is not { IsRunning: true }) return "에이전트가 실행 중이 아닙니다";
         CancelAllPending(); // a new command supersedes open supervised approvals
         var label = shown ?? text;
+        _lastGoal = new GoalRecord(text, shown, _goalSource, _goalForceReadOnly, _goalKind, _runningPlan);
+        _goalObservations = 0;
+        _goalSawLogin = false;
         var shot = Shot("command", label);
         _audit?.Write("command", ("text", label), ("sent", shown != null ? text : null), ("readOnly", EffectiveReadOnly), ("ticket", _ticket), ("source", _goalSource),
             ("execMode", ExecMode == "run" ? null : ExecMode),
