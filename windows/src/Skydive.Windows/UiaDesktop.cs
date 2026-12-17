@@ -590,7 +590,21 @@ public sealed class UiaDesktop : IDesktop, IDisposable
         if (x.Role == "treeitem" && rect is { Length: 4 }) rect = OwnRow(el, rect);
         bool preferMouse = x.InWeb || x.Role is "textfield" or "passwordfield" or "combobox" or "document";
         string? coveredBy = null;
-        if (preferMouse && VerifiedPoint(el, rect, out coveredBy) is { } p)
+        var hitPoint = preferMouse ? VerifiedPoint(el, rect, out coveredBy) : null;
+        if (hitPoint == null && preferMouse && _popupOnTop)
+        {
+            // A browser popup of the target (form suggestions, autofill) lies over the spot. Escape closes such
+            // popups first (Chromium keeps the key from the page while one is open); then look again. Found on a
+            // real desktop: a filter's earlier value came back as a suggestion list covering the grid's first row.
+            if (Activate(_observedHwnd))
+            {
+                _input.TapKey(0x1B);
+                Thread.Sleep(150);
+                hitPoint = VerifiedPoint(el, rect, out coveredBy);
+                if (hitPoint == null && coveredBy != null) coveredBy += " (a browser popup; Escape did not close it)";
+            }
+        }
+        if (hitPoint is { } p)
         {
             if (InputInjector.UserButtonDown) return ActionOutcome.Failure(ButtonHeldError);
             RealClick(p);
@@ -665,9 +679,13 @@ public sealed class UiaDesktop : IDesktop, IDisposable
     /// <summary>Hides the console's own overlays (agent cursor, hint ring) at once, when a hit test lands on one.</summary>
     public Action? HideOverlays { get; set; }
 
+    /// <summary>Set by the latest <see cref="VerifiedPoint"/>: the spot is covered by a popup window owned by the target.</summary>
+    private bool _popupOnTop;
+
     private POINT? VerifiedPoint(IUIAutomationElement el, double[]? rect, out string? coveredBy)
     {
         coveredBy = null;
+        _popupOnTop = false;
         if (rect == null || rect[2] < 1 || rect[3] < 1) return null;
         var p = new POINT((int)Math.Round(rect[0] + rect[2] / 2), (int)Math.Round(rect[1] + rect[3] / 2));
         var under = WindowFromPoint(p);
@@ -683,6 +701,7 @@ public sealed class UiaDesktop : IDesktop, IDisposable
             coveredBy = $"another window ({ClassNameOf(under)}, pid {ProcessIdOf(under)})";
             return null;
         }
+        bool inPopup = GetAncestor(under, GA_ROOT) != GetAncestor(_observedHwnd, GA_ROOT);
         var uia = Uia();
         IUIAutomationElement? node;
         try { node = uia.ElementFromPoint(p); } catch (COMException) { return null; }
@@ -706,10 +725,11 @@ public sealed class UiaDesktop : IDesktop, IDisposable
             }
             catch (COMException) { return null; }
         }
+        _popupOnTop = inPopup;
         try
         {
             if (hit != null)
-                coveredBy = $"{RoleOf(UiaValues.Int(UiaValues.Current(hit, UiaIds.ControlType)), false)} \"{ElementBudget.Truncate(UiaValues.Str(UiaValues.Current(hit, UiaIds.Name)), 50)}\"";
+                coveredBy = (inPopup ? "a browser popup with " : "") + $"{RoleOf(UiaValues.Int(UiaValues.Current(hit, UiaIds.ControlType)), false)} \"{ElementBudget.Truncate(UiaValues.Str(UiaValues.Current(hit, UiaIds.Name)), 50)}\"";
         }
         catch (COMException) { }
         return null;
