@@ -25,6 +25,8 @@ jobs:
   package-windows:
     runs-on: windows-latest
     needs: test-linux
+    permissions:
+      contents: write   # the "latest" release that scripts/get.ps1 downloads
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -67,4 +69,30 @@ jobs:
           path: |
             ${{ runner.temp }}/selftest
             !${{ runner.temp }}/selftest/browser-profile
-
+      # A self-tested build of main becomes the "latest" release: Windows servers install it with
+      # irm https://raw.githubusercontent.com/<repo>/main/windows/scripts/get.ps1 | iex
+      - name: Publish the latest release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = Get-ChildItem windows/dist/*.zip | Select-Object -First 1
+          $asset = Join-Path $env:RUNNER_TEMP "SkydiveVCF-win-x64.zip"
+          Copy-Item $zip.FullName $asset
+          $hash = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLower()
+          "$hash  SkydiveVCF-win-x64.zip" | Set-Content -Encoding ascii (Join-Path $env:RUNNER_TEMP "SkydiveVCF-win-x64.zip.sha256")
+          $version = $zip.BaseName -replace '^SkydiveVCF-','' -replace '-win-x64$',''
+          gh release delete latest --cleanup-tag --yes 2>$null
+          $notes = "Skydive VCF Console $version (commit ${{ github.sha }}), self-test passed on windows-latest.`n`n관리자 PowerShell:`n``````powershell`nirm https://raw.githubusercontent.com/${{ github.repository }}/main/windows/scripts/get.ps1 | iex`n``````"
+          gh release create latest $asset "$asset.sha256" --title "Skydive VCF Console $version" --notes $notes --target ${{ github.sha }} --latest
+      # The path an operator uses: the one-liner against the release just published, in Windows PowerShell 5.1.
+      - name: Install from the release with get.ps1
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: powershell
+        run: |
+          $env:SKYDIVE_REPO = "${{ github.repository }}"
+          Get-Content -Raw windows/scripts/get.ps1 | Invoke-Expression
+          $exe = Join-Path $env:ProgramFiles "SkydiveVCF\SkydiveVcf.exe"
+          if (-not (Test-Path $exe)) { throw "not installed: $exe" }
+          Write-Host "installed: $((Get-Item $exe).VersionInfo.ProductVersion)"

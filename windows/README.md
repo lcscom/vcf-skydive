@@ -182,10 +182,20 @@ zip과 SHA256 값을 반출·반입 절차에 따라 내부망으로 옮깁니�
 **Win+R 차단**, **주소창 외부 주소 거부**, **허용 목록 밖 페이지 차단과 뒤로 가기만 허용**, 화면 변화 감지, 스크린샷 캡처, 자격 증명 관리자,
 입력 감시 후킹, 관리 설정 파일 권한, 사내 LLM 연결(참고). 시험 페이지의 접근성 트리와 이벤트는 이 저장소에서 Chrome으로 확인했습니다.
 
-## 설치 (내부망 PC, 관리자 PowerShell)
+## 설치 (관리자 PowerShell)
+
+인터넷(github.com)이 되는 Windows 서버라면 한 줄로 받아서 설치합니다. 자체 시험을 통과한 최신 빌드를 받아 SHA-256을
+확인한 뒤 `install.ps1`을 실행하며, 같은 명령으로 업데이트합니다 (기존 설정·감사 로그 유지, 실행 중인 콘솔은 종료).
 
 ```powershell
-Expand-Archive SkydiveVCF-0.11.0-win-x64.zip C:\Temp\SkydiveVCF
+irm https://raw.githubusercontent.com/lcscom/vcf-skydive/main/windows/scripts/get.ps1 | iex
+```
+
+인터넷이 막힌 내부망 PC는 [Releases](https://github.com/lcscom/vcf-skydive/releases/latest)의 `SkydiveVCF-win-x64.zip`을
+반입해 설치합니다.
+
+```powershell
+Expand-Archive SkydiveVCF-win-x64.zip C:\Temp\SkydiveVCF
 cd C:\Temp\SkydiveVCF
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
