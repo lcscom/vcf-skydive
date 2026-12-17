@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -89,11 +90,29 @@ if (Flag("--selftest"))
 bool sim = Flag("--sim") || !OperatingSystem.IsWindows();
 if (OperatingSystem.IsWindows()) WindowsPlatform.EnableDpiAwareness();
 
+// A windowed app has no console: anything that kills it must be shown, not only logged.
+AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+{
+    var msg = e.ExceptionObject?.ToString() ?? "unknown error";
+    try { Log("FATAL " + msg); } catch (Exception) { }
+    if (OperatingSystem.IsWindows() && !sim)
+        WindowsPlatform.Alert($"콘솔이 예기치 않게 종료됩니다.\n\n{(e.ExceptionObject as Exception)?.Message}\n\n로그: {Path.Combine(logDir, "console.log")}");
+};
+
 // One console per user session.
 using var instance = new Mutex(true, $@"Local\SkydiveVCF-{Environment.UserName}", out var firstInstance);
 if (!firstInstance && !Flag("--check-config"))
 {
-    if (OperatingSystem.IsWindows()) WindowsPlatform.BringExistingHudToFront();
+    if (!OperatingSystem.IsWindows() || WindowsPlatform.BringExistingHudToFront()) return 0;
+    // The other console runs without a HUD window (its HUD failed to open or was closed by force): offer to replace it.
+    var me = Environment.ProcessId;
+    var others = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(Environment.ProcessPath ?? "SkydiveVcf"))
+        .Where(o => o.Id != me && o.SessionId == Process.GetCurrentProcess().SessionId).ToList();
+    if (WindowsPlatform.Alert($"이미 실행 중인 콘솔(PID {string.Join(", ", others.Select(o => o.Id))})이 창 없이 남아 있습니다.\n종료하고 새로 시작할까요?", yesNo: true, error: false))
+    {
+        foreach (var o in others) { try { o.Kill(entireProcessTree: true); o.WaitForExit(5000); } catch (Exception) { } }
+        if (Environment.ProcessPath is { } self) Process.Start(new ProcessStartInfo(self) { UseShellExecute = false });
+    }
     return 0;
 }
 
@@ -611,7 +630,16 @@ Log("HUD " + origin + " (token in the URL passed to the HUD window)");
 
 if (!Flag("--no-hud") && !platform.IsSimulator)
 {
-    if (await platform.OpenHudAsync(hudUrl) is { } hudError) { host.Errors.Add(hudError); Log(hudError); }
+    if (await platform.OpenHudAsync(hudUrl) is { } hudError)
+    {
+        // Without its window the console cannot be used or stopped: say why and leave instead of running unseen.
+        Log(hudError);
+        if (OperatingSystem.IsWindows())
+            WindowsPlatform.Alert($"HUD 창을 열지 못해 콘솔을 종료합니다.\n\n{hudError}\n\nMicrosoft Edge가 설치되어 있는지, console.json의 ui.browserPath를 확인하세요.\n로그: {Path.Combine(logDir, "console.log")}");
+        await app.StopAsync();
+        await host.DisposeAsync();
+        return 3;
+    }
 }
 else
 {

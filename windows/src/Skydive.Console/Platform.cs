@@ -155,9 +155,22 @@ public sealed class WindowsPlatform : IPlatform
 
     public bool HudAlive => !_hudOpened || _hud.Handle != IntPtr.Zero || HudWindow.Find() != null;
 
-    public static void BringExistingHudToFront()
+    /// <summary>Brings the running console's HUD forward; false when that console has no HUD window.</summary>
+    public static bool BringExistingHudToFront()
     {
-        if (HudWindow.Find() is { } h) Skydive.Windows.Interop.Native.SetForegroundWindow(h);
+        if (HudWindow.Find() is not { } h || h == IntPtr.Zero) return false;
+        Skydive.Windows.Interop.Native.SetForegroundWindow(h);
+        return true;
+    }
+
+    /// <summary>A native message box: the console is a windowed app with no console, so a startup problem
+    /// must be shown, not only logged. Returns true for "Yes".</summary>
+    public static bool Alert(string text, bool yesNo = false, bool error = true)
+    {
+        uint type = (yesNo ? Skydive.Windows.Interop.Native.MB_YESNO : Skydive.Windows.Interop.Native.MB_OK)
+                    | (error ? Skydive.Windows.Interop.Native.MB_ICONERROR : Skydive.Windows.Interop.Native.MB_ICONWARNING)
+                    | Skydive.Windows.Interop.Native.MB_TOPMOST | Skydive.Windows.Interop.Native.MB_SETFOREGROUND;
+        return Skydive.Windows.Interop.Native.MessageBoxW(IntPtr.Zero, text, "Skydive VCF Console", type) == Skydive.Windows.Interop.Native.IDYES;
     }
 
     public static void EnableDpiAwareness() =>
