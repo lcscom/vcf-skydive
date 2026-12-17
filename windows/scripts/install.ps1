@@ -58,6 +58,7 @@ $s.Description = "VCF / ANS 운영 에이전트 콘솔 (내부망 전용)"
 $s.Save()
 
 Write-Host "`n설정 점검:" -ForegroundColor Cyan
+[Console]::OutputEncoding = [Text.Encoding]::UTF8   # the exe writes UTF-8; PowerShell 5.1 would read it as the OEM code page
 & (Join-Path $InstallDir "SkydiveVcf.exe") --check-config --config $cfg | Write-Host
 if ($LASTEXITCODE -ne 0) {
     Write-Host "  → 설치는 끝났습니다. 처음 설치 직후에는 예시 주소라 위 오류가 정상입니다." -ForegroundColor Yellow
