@@ -589,7 +589,9 @@
     const banner = $("banner");
     if (status.errors.length) {
       banner.className = "banner";
-      banner.replaceChildren(el("b", null, "설정 오류 — 에이전트가 동작하지 않습니다"), ...status.errors.map((e) => el("div", null, "• " + e)));
+      const fix = el("button", "btn run", "설정 열기");
+      fix.onclick = openSettings;
+      banner.replaceChildren(el("b", null, "설정 오류 — 에이전트가 동작하지 않습니다"), ...status.errors.map((e) => el("div", null, "• " + e)), fix);
     } else if (status.warnings.length) {
       banner.className = "banner warn";
       banner.replaceChildren(el("b", null, "주의"), ...status.warnings.map((e) => el("div", null, "• " + e)));
@@ -598,7 +600,7 @@
     const sl = $("status-line");
     sl.replaceChildren(
       el("span", null, `LLM ${status.llm}`),
-      el("span", status.keyPresent ? "good" : "bad", status.keyPresent ? "키 ✓" : "키 없음"),
+      el("span", status.keyPresent ? "good" : null, status.keyPresent ? "키 ✓" : "인증 없음"),
       el("span", status.auditFile ? "good" : "bad", status.auditFile ? "감사 ✓" : "감사 ✕"),
       el("span", status.sim ? null : status.hooks ? "good" : "bad", status.sim ? "시뮬레이터" : status.hooks ? "입력 감시 ✓" : "입력 감시 ✕"),
     );
@@ -619,7 +621,7 @@
     const checks = $("checks");
     const items = [
       [status.errors.length === 0, "설정 검사", status.errors.length ? status.errors.join(" / ") : "오류 없음"],
-      [status.keyPresent, "LLM API 키", status.keyPresent ? "자격 증명 관리자에 저장됨" : "없음"],
+      [true, "LLM 인증", status.keyPresent ? "API 키 (자격 증명 관리자)" : "인증 없음 (키 미사용)"],
       [!!status.auditFile, "감사 로그 (해시 체인)", status.auditFile || "기록 불가"],
       [status.sim || status.hooks, "사용자 개입 감지", status.sim ? "시뮬레이터" : status.hooks ? (status.pointer === "system" ? "마우스 이동·클릭·키보드" : "클릭·휠·키보드 (마우스 이동은 개입 아님)") : "후킹 실패"],
       [true, "포인터", status.pointer === "system" ? "시스템 커서: 에이전트가 마우스를 움직입니다" : "에이전트 커서: 보라색 커서가 대신 움직이고 사용자 마우스는 그대로"],
@@ -645,7 +647,6 @@
       paths.appendChild(el("dt", null, k));
       paths.appendChild(el("dd", null, v || "—"));
     }
-    $("key-section").classList.toggle("hidden", status.sim);
     $("btn-report-dl").href = `/api/report.md?t=${encodeURIComponent(token)}`;
     if (agentState === "starting" && status.state) setState(status.state);
   }
@@ -691,15 +692,13 @@
     try { await api("/api/restart", {}); } catch (e) { add(el("div", "log error", e.message)); }
     refreshStatus();
   };
-  $("key-form").onsubmit = async (e) => {
-    e.preventDefault();
-    const key = $("key-input").value;
-    $("key-input").value = "";
-    try { await api("/api/key", { key }); add(el("div", "sys", key ? "API 키를 저장하고 에이전트를 재시작했습니다" : "API 키를 삭제했습니다")); }
-    catch (err) { add(el("div", "log error", err.message)); }
-    $("drawer").classList.add("hidden");
-    refreshStatus();
-  };
+  async function openSettings() {
+    try {
+      const r = await api("/api/settings/open", {});
+      if (!r.opened) window.open(`/settings?t=${encodeURIComponent(token)}`, "_blank", "width=1180,height=900");
+    } catch (e) { add(el("div", "log error", e.message)); }
+  }
+  $("btn-open-settings").onclick = () => { $("drawer").classList.add("hidden"); openSettings(); };
   $("runbook").onchange = () => {
     const rb = status && status.runbooks.find((r) => String(r.i) === $("runbook").value);
     if (!rb) return;

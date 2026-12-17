@@ -106,6 +106,27 @@ post /api/confirm "{\"id\":\"$CID\",\"approved\":true,\"reason\":\"계획 단계
 for _ in $(seq 100); do grep -q '"state":"done"' "$CFG.sse2" && break; sleep 0.1; done
 kill $SSE 2>/dev/null || true
 grep -q '"state":"done"' "$CFG.sse2" && echo "  ok    approved plan $PLAN ran (gate confirm $CID answered)"
+# Settings screen over the HUD API: load, check, connection test (key / no key), save with backup and audit.
+[[ "$(curl -s -o /dev/null -w '%{http_code}' "$URL/settings?t=$T")" == "200" ]] && echo "  ok    settings page served"
+CFGJSON="$(curl -s -H "X-Skydive-Token: $T" "$URL/api/config")"
+python3 - "$CFGJSON" "$CFG" <<'PY'
+import json, sys
+m = json.loads(sys.argv[1]); assert m["path"] == sys.argv[2] and m["directWrite"] and "llm" in m["config"], m
+d = m["config"]; d["network"]["allowedHosts"] = ["*"]
+json.dump({"config": d}, open(sys.argv[2] + ".bad", "w"))
+d["network"]["allowedHosts"] = [".vcf.local", "10.0.0.0/8", "127.0.0.1"]; d["llm"]["maxSteps"] = 25
+json.dump({"config": d}, open(sys.argv[2] + ".good", "w"))
+json.dump({"config": d, "what": "llm", "noKey": True}, open(sys.argv[2] + ".nokey", "w"))
+json.dump({"config": d, "what": "llm"}, open(sys.argv[2] + ".key", "w"))
+PY
+api() { curl -s -X POST -H "X-Skydive-Token: $T" -H 'Content-Type: application/json' --data-binary "@$2" "$URL$1"; }
+api /api/config/validate "$CFG.bad" | grep -q 'must not allow every host' && echo "  ok    settings check refuses an allow-everything host list"
+[[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "X-Skydive-Token: $T" -H 'Content-Type: application/json' --data-binary "@$CFG.bad" "$URL/api/config/save")" == "400" ]] && echo "  ok    invalid settings are not saved"
+api /api/config/test "$CFG.nokey" | grep -q '인증을 요구' && echo "  ok    connection test without a key: server asks for authentication"
+api /api/config/test "$CFG.key" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"], r; print("  ok    connection test with the key:", r["summary"])'
+api /api/config/save "$CFG.good" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["saved"] and any(c.startswith("llm.maxSteps") for c in r["changes"]), r; print("  ok    settings saved:", " | ".join(r["changes"]))'
+python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); assert c["llm"]["maxSteps"]==25' "$CFG" && ls "$(dirname "$CFG")"/backup/console-*.json >/dev/null && echo "  ok    file rewritten, previous copy in backup/"
+grep -q '"config_changed"' "$CFG.audit"/audit-*.jsonl && echo "  ok    settings change in the audit trail"
 EVZ="$(curl -s -X POST -H "X-Skydive-Token: $T" "$URL/api/evidence" | python3 -c 'import json,sys; print(json.load(sys.stdin)["file"])')"
 AUDIT="$(ls "$CFG.audit"/audit-*.jsonl | head -1)"
 kill $CONSOLE; wait $CONSOLE 2>/dev/null || true; CONSOLE=""

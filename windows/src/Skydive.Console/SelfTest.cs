@@ -329,6 +329,55 @@ public sealed class SelfTest
             return (chk.Ok && res.Shots > 0, chk.Ok ? $"파일 {res.Files}개 · 감사 {res.AuditLines}행 · 스크린샷 {res.Shots}장 검증 통과" : string.Join("; ", chk.Problems));
         });
 
+        await Step("설정 화면 저장 경로 (--apply-config)", async () =>
+        {
+            // What the elevated half of "저장" does, run here without UAC on a copy: hash check, backup, atomic write.
+            var dir = Path.Combine(_outDir, "settings-apply");
+            Directory.CreateDirectory(dir);
+            var target = Path.Combine(dir, "console.json");
+            var source = _baseCfg.SourcePath ?? Path.Combine(baseDir, "config", "console.json");
+            File.Copy(source, target, true);
+            var draft = ConfigEditor.ToEditable(ConsoleConfig.Load(target));
+            draft["llm"]!["maxSteps"] = 17;
+            var payload = ConfigEditor.Payload(draft, null);
+            var payloadFile = Path.Combine(dir, "payload.json");
+            await File.WriteAllBytesAsync(payloadFile, payload);
+            async Task<(int Code, string Result)> Run(string sha)
+            {
+                var result = Path.Combine(dir, "result-" + Guid.NewGuid().ToString("N") + ".json");
+                var psi = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false };
+                foreach (var a in new[] { "--apply-config", payloadFile, "--sha256", sha, "--target", target, "--result", result }) psi.ArgumentList.Add(a);
+                using var p = Process.Start(psi)!;
+                await p.WaitForExitAsync();
+                return (p.ExitCode, File.Exists(result) ? await File.ReadAllTextAsync(result) : "");
+            }
+            var tampered = await Run(new string('0', 64));
+            if (tampered.Code == 0) return (false, "해시가 다른 내용도 저장했습니다");
+            var ok = await Run(ConfigEditor.Sha256(payload));
+            var back = ConsoleConfig.Load(target);
+            bool backup = Directory.Exists(Path.Combine(dir, "backup")) && Directory.GetFiles(Path.Combine(dir, "backup")).Length == 1;
+            return (ok.Code == 0 && back.Llm.MaxSteps == 17 && backup,
+                $"해시 불일치 거부(exit {tampered.Code}) · 저장 exit {ok.Code} · maxSteps={back.Llm.MaxSteps} · 백업 {(backup ? "1개" : "없음")} · {ok.Result}");
+        });
+
+        await Step("설정 창 열기·닫기", async () =>
+        {
+            // The settings window carries the HUD's title marker (never an agent target) and closes with the console.
+            if (HudWindow.Find() != null) return (false, "시험 전에 이미 콘솔 창이 열려 있습니다");
+            var page = "data:text/html;charset=utf-8," + Uri.EscapeDataString("<title>Skydive VCF Console — 설정</title><h1>settings</h1>");
+            if (!HudWindow.OpenAux(browser, page, 900, 700)) return (false, "브라우저를 실행하지 못했습니다");
+            var sw = Stopwatch.StartNew();
+            while (HudWindow.Find() == null && sw.ElapsedMilliseconds < 20_000) await Task.Delay(200);
+            var opened = HudWindow.Find();
+            if (opened == null) return (false, "20초 안에 설정 창이 보이지 않았습니다");
+            bool own = new HudWindow().Owns(opened.Value);
+            HudWindow.CloseAll();
+            sw.Restart();
+            while (HudWindow.Find() != null && sw.ElapsedMilliseconds < 10_000) await Task.Delay(200);
+            bool closed = HudWindow.Find() == null;
+            return (own && closed, $"열림 · 콘솔 소유 창으로 인식 {(own ? "✓" : "✕")} · 닫기 {(closed ? "✓" : "✕")}");
+        });
+
         if (_baseCfg.SourcePath != null)
             await Step("관리 설정 파일 권한", async () =>
             {

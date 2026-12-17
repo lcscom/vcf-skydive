@@ -108,4 +108,35 @@ public sealed class HudWindow
     {
         try { _process?.CloseMainWindow(); } catch (InvalidOperationException) { }
     }
+
+    /// <summary>Closes every console window (HUD and settings), e.g. before the console restarts.</summary>
+    public static void CloseAll()
+    {
+        var mine = new List<IntPtr>();
+        EnumWindows((h, _) =>
+        {
+            if (IsWindowVisible(h) && WindowText(h).Contains(TitleMarker, StringComparison.Ordinal)) mine.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        foreach (var h in mine) PostMessage(h, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    /// <summary>Another app window of the HUD's browser profile (the settings screen), centred on the primary screen.
+    /// A window that carries <see cref="TitleMarker"/> is the console's own: never an agent target.</summary>
+    public static bool OpenAux(string browser, string url, int width, int height)
+    {
+        int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+        int w = Math.Min(width, sw - 40), h = Math.Min(height, sh - 80);
+        var profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SkydiveVCF", "hud-profile");
+        var psi = new ProcessStartInfo(browser) { UseShellExecute = false };
+        foreach (var a in new[]
+                 {
+                     "--app=" + url, "--user-data-dir=" + profile, $"--window-size={w},{h}",
+                     $"--window-position={Math.Max(0, (sw - w) / 2)},{Math.Max(0, (sh - h) / 2 - 20)}",
+                     "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions",
+                 })
+            psi.ArgumentList.Add(a);
+        try { using var _ = Process.Start(psi); return true; }
+        catch (System.ComponentModel.Win32Exception) { return false; }
+    }
 }

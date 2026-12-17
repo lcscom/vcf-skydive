@@ -55,7 +55,7 @@ static class A
     }
 }
 
-public static class Tests
+public static partial class Tests
 {
     /// <summary>The live audit file, read the way the console reads it (shared with the open writer).</summary>
     /// <summary>Best-effort temp cleanup: Windows may hold a handle (AV scanner, late flush) for a moment.</summary>

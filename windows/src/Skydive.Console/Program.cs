@@ -25,6 +25,8 @@ using Skydive.Policy;
 //   SkydiveVcf.exe --verify-evidence <zip>  check an evidence package offline and exit (0 = intact)
 //   SkydiveVcf.exe --mcp               MCP server on stdio for Claude Code (bridges to the running console)
 //   SkydiveVcf.exe --mcp-setup         register --mcp with Claude Code and install the skydive-vcf skill
+//   SkydiveVcf.exe --apply-config <payload> --sha256 <h> --target <console.json> --result <file>
+//                                      write settings saved in the settings screen (run elevated by the console via UAC)
 
 var argv = args.ToList();
 string? Arg(string name) { int i = argv.IndexOf(name); return i >= 0 && i + 1 < argv.Count ? argv[i + 1] : null; }
@@ -34,7 +36,7 @@ var baseDir = AppContext.BaseDirectory;
 var logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) is { Length: > 0 } la ? la : Path.GetTempPath(), "SkydiveVCF", "logs");
 Directory.CreateDirectory(logDir);
 var logFile = new FileLog(Path.Combine(logDir, "console.log"));
-void Log(string s) => logFile.Write(s);
+void Log(string s) => logFile!.Write(s);
 
 if (Arg("--verify-audit") is { } auditPath)
 {
@@ -71,6 +73,52 @@ if (Arg("--verify-evidence") is { } evidencePath)
         Console.WriteLine("FAILED: not a readable evidence package: " + ex.Message);
         return 1;
     }
+}
+
+if (Arg("--apply-config") is { } payloadPath)
+{
+    // Elevated half of "저장" in the settings screen: the console wrote the payload and its hash, an administrator
+    // approved the UAC prompt; check the hash (what was shown is what gets written), check the content, write.
+    var resultPath = Arg("--result");
+    void Result(bool ok, string message, List<string>? changes = null)
+    {
+        if (resultPath == null) return;
+        try { File.WriteAllText(resultPath, new JsonObject { ["ok"] = ok, ["message"] = message, ["changes"] = new JsonArray((changes ?? new()).Select(c => (JsonNode)c).ToArray()) }.ToJsonString()); }
+        catch (Exception) { }
+    }
+    try
+    {
+        var target = Path.GetFullPath(Arg("--target") ?? "");
+        if (!string.Equals(Path.GetFileName(target), "console.json", StringComparison.OrdinalIgnoreCase)
+            || !(ConsoleConfig.CandidatePaths(baseDir).Any(c => string.Equals(Path.GetFullPath(c), target, StringComparison.OrdinalIgnoreCase)) || File.Exists(target)))
+        {
+            Result(false, "저장 대상이 console.json이 아닙니다: " + target);
+            return 2;
+        }
+        var payload = File.ReadAllBytes(payloadPath);
+        if (!string.Equals(ConfigEditor.Sha256(payload), Arg("--sha256"), StringComparison.OrdinalIgnoreCase))
+        {
+            Result(false, "저장할 설정이 승인 후에 바뀌었습니다 (해시 불일치) — 다시 저장하세요");
+            return 2;
+        }
+        var changes = ConfigEditor.Apply(payload, target, baseDir);
+        Log($"config written by elevated apply: {target} ({changes.Count} changes)");
+        Result(true, "저장했습니다", changes);
+        return 0;
+    }
+    catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException or ArgumentException)
+    {
+        Result(false, ex.Message);
+        return 1;
+    }
+}
+
+// A restart from the settings screen: wait for the previous console to let go of its single-instance lock.
+if (int.TryParse(Arg("--wait-pid"), out var waitPid))
+{
+    try { using var prev = Process.GetProcessById(waitPid); prev.WaitForExit(20_000); }
+    catch (ArgumentException) { }
+    catch (InvalidOperationException) { }
 }
 
 if (Flag("--selftest"))
@@ -222,6 +270,27 @@ if (cfg.Recording.Enabled && audit != null && platform.CreateCapture(cfg) is { }
 JobManager? jobs = cfg.Integrations.ClaudeCode.Enabled ? new JobManager(host, cfg, audit) : null;
 var agentToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
 
+var exit = new TaskCompletionSource();
+int restartRequested = 0;
+void RestartConsole()
+{
+    // Settings are read once at start-up: a saved config takes effect in a fresh console.
+    if (Interlocked.Exchange(ref restartRequested, 1) == 1 || Environment.ProcessPath is not { } self) return;
+    var psi = new ProcessStartInfo(self) { UseShellExecute = false };
+    for (int i = 0; i < args.Length; i++)
+    {
+        if (args[i] == "--wait-pid") { i++; continue; }
+        psi.ArgumentList.Add(args[i]);
+    }
+    psi.ArgumentList.Add("--wait-pid");
+    psi.ArgumentList.Add(Environment.ProcessId.ToString());
+    Log("restart after settings change");
+    try { using var _ = Process.Start(psi); }
+    catch (Exception ex) { Log("restart failed: " + ex.Message); return; }
+    platform!.CloseWindows();
+    exit!.TrySetResult();
+}
+
 // ---------------------------------------------------------------- HUD web server (loopback only)
 var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
 int port = int.TryParse(Arg("--port"), out var p) ? p : cfg.Ui.Port;
@@ -291,6 +360,9 @@ void ConfigureApp(WebApplication app)
     app.MapGet("/app.js", () => Resource("app.js", "text/javascript; charset=utf-8"));
     app.MapGet("/app.css", () => Resource("app.css", "text/css; charset=utf-8"));
     app.MapGet("/icon.svg", () => Resource("icon.svg", "image/svg+xml"));
+    app.MapGet("/settings", () => Resource("settings.html", "text/html; charset=utf-8"));
+    app.MapGet("/settings.js", () => Resource("settings.js", "text/javascript; charset=utf-8"));
+    app.MapGet("/settings.css", () => Resource("settings.css", "text/css; charset=utf-8"));
 
     app.MapGet("/api/status", () =>
     {
@@ -584,6 +656,138 @@ void ConfigureApp(WebApplication app)
         audit?.Write(key.Length == 0 ? "api_key_deleted" : "api_key_set", ("target", cfg.Llm.CredentialTarget));
         return Results.Json(new { ok = await host.StartAgentAsync() });
     });
+    // ---------------------------------------------------------------- settings screen
+    string ConfigTarget() => cfg.SourcePath ?? ConsoleConfig.CandidatePaths(baseDir).First();
+    bool CanWriteDirectly(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) { using var f = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite); return true; }
+            var dir = Path.GetDirectoryName(path)!;
+            if (!Directory.Exists(dir)) return false;
+            var probe = Path.Combine(dir, ".write-test-" + Guid.NewGuid().ToString("N"));
+            File.WriteAllText(probe, "");
+            File.Delete(probe);
+            return true;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { return false; }
+    }
+    (JsonObject? Draft, string? Pem, string? Error) DraftFrom(JsonObject b)
+    {
+        if (b["config"] is not JsonObject d) return (null, null, "설정이 비어 있습니다");
+        var pem = b["caPem"]?.GetValue<string>();
+        return ((JsonObject)d.DeepClone(), string.IsNullOrWhiteSpace(pem) ? null : pem, null);
+    }
+
+    app.MapGet("/api/config", () =>
+    {
+        var target = ConfigTarget();
+        JsonObject current;
+        try { current = ConfigEditor.ToEditable(File.Exists(target) ? ConsoleConfig.Load(target) : cfg); }
+        catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException) { current = ConfigEditor.ToEditable(cfg); }
+        var backups = Path.Combine(Path.GetDirectoryName(target) ?? ".", "backup");
+        return Results.Json(new JsonObject
+        {
+            ["config"] = current,
+            ["path"] = target,
+            ["directWrite"] = CanWriteDirectly(target),
+            ["managed"] = target.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), StringComparison.OrdinalIgnoreCase),
+            ["caPath"] = ConfigEditor.CaPathFor(target),
+            ["keyPresent"] = !string.IsNullOrEmpty(ReadKey()),
+            ["sim"] = platform.IsSimulator,
+            ["running"] = new JsonObject { ["errors"] = new JsonArray(host.Errors.Select(e => (JsonNode)e).ToArray()) },
+            ["backups"] = new JsonArray((Directory.Exists(backups) ? Directory.GetFiles(backups, "console-*.json").OrderByDescending(f => f, StringComparer.Ordinal).Take(10) : Enumerable.Empty<string>())
+                .Select(f => (JsonNode)Path.GetFileName(f)).ToArray()),
+        });
+    });
+    app.MapPost("/api/config/validate", async (HttpRequest r) =>
+    {
+        var (draft, pem, err) = DraftFrom(await Body(r));
+        if (draft == null) return Results.BadRequest(new { error = err });
+        var (errors, warnings) = ConfigEditor.Validate(draft, baseDir, pem, ConfigTarget());
+        JsonObject? before = null;
+        try { before = File.Exists(ConfigTarget()) ? ConfigEditor.ToEditable(ConsoleConfig.Load(ConfigTarget())) : null; }
+        catch (Exception) { }
+        return Results.Json(new { errors, warnings, changes = ConfigEditor.Diff(before, draft) });
+    });
+    app.MapPost("/api/config/test", async (HttpRequest r) =>
+    {
+        var b = await Body(r);
+        var (draft, pem, err) = DraftFrom(b);
+        if (draft == null) return Results.BadRequest(new { error = err });
+        ConsoleConfig probe;
+        try { probe = ConfigEditor.Parse(draft); }
+        catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidOperationException) { return Results.BadRequest(new { error = "설정 형식 오류: " + ex.Message }); }
+        var what = b["what"]?.GetValue<string>() ?? "llm";
+        // A key typed in the form but not saved yet, else the stored one; empty = no authentication.
+        var typedKey = b["key"]?.GetValue<string>();
+        var key = !string.IsNullOrEmpty(typedKey) ? typedKey
+            : what == "stt" && probe.Stt.CredentialTarget.Length > 0 ? platform.ReadKey(probe.Stt.CredentialTarget) : ReadKey();
+        if (b["noKey"]?.GetValue<bool>() == true) key = null;
+        var result = what == "console"
+            ? await EndpointProbe.TestConsoleUrlAsync(probe, b["url"]?.GetValue<string>() ?? "")
+            : await EndpointProbe.TestModelEndpointAsync(probe, baseDir, what, key, pem);
+        audit?.Write("config_test", ("what", what), ("ok", result.Ok.ToString()), ("summary", result.Summary));
+        return Results.Json(result.ToJson());
+    });
+    app.MapPost("/api/config/save", async (HttpRequest r) =>
+    {
+        if (!host.IsIdle) return Results.Json(new { error = "작업·대기열·계획이 진행 중에는 설정을 바꿀 수 없습니다. 끝난 뒤 저장하세요" }, statusCode: 409);
+        var b = await Body(r);
+        var (draft, pem, err) = DraftFrom(b);
+        if (draft == null) return Results.BadRequest(new { error = err });
+        var target = ConfigTarget();
+        if (pem != null && draft["llm"] is JsonObject llmNode) llmNode["caFile"] = ConfigEditor.CaPathFor(target);
+        var (errors, _) = ConfigEditor.Validate(draft, baseDir, pem, target);
+        if (errors.Count > 0) return Results.Json(new { error = "설정 오류가 있어 저장하지 않았습니다", errors }, statusCode: 400);
+        var payload = ConfigEditor.Payload(draft, pem);
+        List<string> changes;
+        string how;
+        if (CanWriteDirectly(target))
+        {
+            try { changes = ConfigEditor.Apply(payload, target, baseDir); }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException) { return Results.BadRequest(new { error = ex.Message }); }
+            how = "direct";
+        }
+        else
+        {
+            // Managed file: only an administrator may write it. The same executable, elevated through UAC, writes
+            // exactly this payload (hash checked) and reports back through a result file.
+            var pending = Path.Combine(logDir, "..", "pending");
+            Directory.CreateDirectory(pending);
+            var file = Path.Combine(Path.GetFullPath(pending), $"config-{Guid.NewGuid():N}.json");
+            var resultFile = file + ".result.json";
+            await File.WriteAllBytesAsync(file, payload);
+            try
+            {
+                if (await platform.ApplyConfigElevatedAsync(file, ConfigEditor.Sha256(payload), target, resultFile) is { } problem)
+                    return Results.BadRequest(new { error = problem });
+                if (!File.Exists(resultFile)) return Results.BadRequest(new { error = "관리자 권한 저장 결과를 받지 못했습니다" });
+                var res = JsonNode.Parse(await File.ReadAllTextAsync(resultFile))!;
+                if (res["ok"]?.GetValue<bool>() != true) return Results.BadRequest(new { error = res["message"]?.GetValue<string>() ?? "저장 실패" });
+                changes = res["changes"]!.AsArray().Select(c => c!.GetValue<string>()).ToList();
+            }
+            finally
+            {
+                try { File.Delete(file); File.Delete(resultFile); } catch (IOException) { }
+            }
+            how = "elevated";
+        }
+        audit?.Write("config_changed", ("file", target), ("how", how), ("count", changes.Count.ToString()), ("changes", string.Join(" | ", changes.Take(60))));
+        Log($"config saved ({how}): {target}, {changes.Count} changes");
+        bool restart = b["restart"]?.GetValue<bool>() != false && !platform.IsSimulator;
+        if (restart) _ = Task.Run(async () => { await Task.Delay(1500); RestartConsole(); });
+        return Results.Json(new { saved = true, how, changes, restarting = restart, path = target });
+    });
+    app.MapPost("/api/config/restart", () =>
+    {
+        if (!host.IsIdle) return Results.Json(new { error = "작업 중에는 다시 시작할 수 없습니다" }, statusCode: 409);
+        if (platform.IsSimulator) return Results.BadRequest(new { error = "시뮬레이터에서는 다시 시작하지 않습니다" });
+        _ = Task.Run(async () => { await Task.Delay(800); RestartConsole(); });
+        return Results.Ok();
+    });
+    app.MapPost("/api/settings/open", () =>
+        Results.Json(new { opened = !platform.IsSimulator && platform.OpenSettingsWindow($"{origin}/settings?t={token}") }));
     app.MapPost("/api/stt", async (HttpRequest r) =>
     {
         if (string.IsNullOrEmpty(cfg.Stt.BaseUrl)) return Results.BadRequest(new { error = "음성 인식 엔드포인트(stt.baseUrl)가 설정되지 않았습니다" });
@@ -647,6 +851,9 @@ else
 }
 
 await host.StartAgentAsync();
+// A fresh install (example addresses) or a broken config: show the settings screen right away.
+if (!platform.IsSimulator && !Flag("--no-hud") && (configErrors.Count > 0 || host.Errors.Count > 0))
+    platform.OpenSettingsWindow($"{origin}/settings?t={token}");
 
 // Tell local agents (SkydiveVcf.exe --mcp) where this console listens; the file is in this user's profile only.
 string? linkFile = null;
@@ -656,7 +863,6 @@ if (jobs != null)
     catch (Exception ex) { host.Warnings.Add("Claude Code 연결 파일을 쓰지 못했습니다: " + ex.Message); }
 }
 
-var exit = new TaskCompletionSource();
 // Ctrl+C, SIGTERM and Windows shutdown arrive through the host's lifetime.
 app.Lifetime.ApplicationStopping.Register(() => exit.TrySetResult());
 // The console lives as long as its HUD window when there is one.

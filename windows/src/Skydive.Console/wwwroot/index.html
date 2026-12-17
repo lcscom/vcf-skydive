@@ -142,13 +142,10 @@
         <h3>점검</h3>
         <ul class="checks" id="checks"></ul>
       </section>
-      <section id="key-section">
-        <h3>LLM API 키</h3>
-        <p class="muted">Windows 자격 증명 관리자에 저장되며 이 PC의 이 사용자만 읽을 수 있습니다. 에이전트에는 환경 변수로만 전달됩니다.</p>
-        <form id="key-form" autocomplete="off">
-          <input type="password" id="key-input" placeholder="새 키 입력 (비우면 삭제)" autocomplete="new-password">
-          <button class="btn run" type="submit">저장 후 재시작</button>
-        </form>
+      <section>
+        <h3>설정</h3>
+        <p class="muted">AI 모델 서버(PAIS) 주소·인증·사내 CA, 콘솔 바로가기, 허용 호스트, 운영 규칙, 런북을 화면에서 바꿉니다.</p>
+        <div class="row-btns"><button class="btn run" id="btn-open-settings">설정 열기</button></div>
       </section>
       <section>
         <h3>허용된 호스트</h3>

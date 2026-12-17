@@ -30,6 +30,12 @@ public interface IPlatform : IDisposable
     void OpenFile(string path);
     /// <summary>False once the HUD window has gone away (the console then exits).</summary>
     bool HudAlive { get; }
+    /// <summary>Opens the settings screen in its own window; false = let the HUD page open it.</summary>
+    bool OpenSettingsWindow(string url);
+    /// <summary>Closes the console's windows (before a restart).</summary>
+    void CloseWindows();
+    /// <summary>Writes the managed config through an elevated run of this executable (UAC); null on success, else why not.</summary>
+    Task<string?> ApplyConfigElevatedAsync(string payloadFile, string sha256, string target, string resultFile);
 }
 
 public sealed class SimPlatform : IPlatform
@@ -53,6 +59,10 @@ public sealed class SimPlatform : IPlatform
     public Task<ApproverResult>? VerifyApprover(string caption, string message, string group) => null;
     public IReadOnlyList<string> ConfigWritableBy(string path) => Array.Empty<string>();
     public void OpenFile(string path) { }
+    public bool OpenSettingsWindow(string url) => false;
+    public void CloseWindows() { }
+    public Task<string?> ApplyConfigElevatedAsync(string payloadFile, string sha256, string target, string resultFile) =>
+        Task.FromResult<string?>("관리자 권한 저장은 Windows에서만 지원됩니다");
     public void Dispose() { }
 }
 
@@ -151,6 +161,38 @@ public sealed class WindowsPlatform : IPlatform
     public void OpenFile(string path)
     {
         using var _ = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
+    }
+
+    public bool OpenSettingsWindow(string url) =>
+        HudWindow.FindBrowser(_cfg.Ui.BrowserPath) is { } browser && HudWindow.OpenAux(browser, url, 1180, 900);
+
+    public void CloseWindows() => HudWindow.CloseAll();
+
+    public async Task<string?> ApplyConfigElevatedAsync(string payloadFile, string sha256, string target, string resultFile)
+    {
+        var self = Environment.ProcessPath ?? throw new InvalidOperationException("실행 파일 경로를 알 수 없습니다");
+        static string Q(string s) => "\"" + s.Replace("\"", "") + "\"";
+        var psi = new System.Diagnostics.ProcessStartInfo(self)
+        {
+            UseShellExecute = true,
+            Verb = "runas",
+            WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden,
+            Arguments = $"--apply-config {Q(payloadFile)} --sha256 {sha256} --target {Q(target)} --result {Q(resultFile)}",
+        };
+        System.Diagnostics.Process? p;
+        try { p = System.Diagnostics.Process.Start(psi); }
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            return "관리자 승인(UAC)이 취소되어 저장하지 않았습니다";
+        }
+        if (p == null) return "관리자 권한으로 실행하지 못했습니다";
+        using (p)
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+            try { await p.WaitForExitAsync(cts.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return "관리자 권한 저장이 3분 안에 끝나지 않았습니다"; }
+        }
+        return null;
     }
 
     public bool HudAlive => !_hudOpened || _hud.Handle != IntPtr.Zero || HudWindow.Find() != null;

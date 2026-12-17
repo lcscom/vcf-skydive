@@ -60,7 +60,7 @@ $s.Save()
 Write-Host "`n설정 점검:" -ForegroundColor Cyan
 & (Join-Path $InstallDir "SkydiveVcf.exe") --check-config --config $cfg | Write-Host
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "  → 설치는 끝났습니다. 위 설정 오류는 console.json을 이 환경에 맞게 고치면 사라집니다 (처음 설치 직후에는 예시 주소라 정상)." -ForegroundColor Yellow
-    Write-Host "    notepad `"$cfg`"   고친 뒤:  & `"$InstallDir\SkydiveVcf.exe`" --check-config | Out-Host" -ForegroundColor Yellow
+    Write-Host "  → 설치는 끝났습니다. 처음 설치 직후에는 예시 주소라 위 오류가 정상입니다." -ForegroundColor Yellow
+    Write-Host "    콘솔을 실행하면 설정 화면이 자동으로 열립니다. 거기서 PAIS 주소·모델·허용 호스트를 넣고 '연결 테스트' 후 '저장'하세요." -ForegroundColor Yellow
 }
-Write-Host "`n설치 완료. 시작 메뉴 'Skydive VCF Console'로 실행하고, 처음 실행 시 ⚙ 설정에서 LLM API 키를 등록하세요." -ForegroundColor Green
+Write-Host "`n설치 완료. 시작 메뉴 'Skydive VCF Console'로 실행하세요. 모든 설정은 HUD의 ⚙ → '설정 열기'에서 바꿉니다 (저장 시 관리자 승인 창)." -ForegroundColor Green

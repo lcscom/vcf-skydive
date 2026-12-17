@@ -91,6 +91,8 @@ Windows 호스트(UI Automation·SendInput)와 금융권 내부망에 맞춘 정
 - **vSphere Client 실기 시나리오 (v0.10)**: `--selftest`가 vSphere Client를 본뜬 화면(인벤토리 트리, 탭, VM 1,500대 가상 스크롤 그리드,
   ACTIONS 메뉴, 2단계 스냅샷 마법사, Recent Tasks 진행률, iframe 스냅샷 목록, 세션 만료 로그인 화면)에서 스크롤로 VM 찾기, 계획 승인 스냅샷 생성,
   작업 중 세션 만료 → 정지 → 로그인 후 이어서를 실제 Edge로 확인하고, 요소 수천 개 화면의 관측 시간과 요소 상한도 잽니다.
+- **웹 설정 화면 (v0.11)**: console.json을 메모장으로 고칠 필요 없이 탭별 양식으로 바꿉니다. 저장 전 연결 테스트(TLS·인증·모델),
+  사내 CA 지문 확인 후 신뢰, 바뀌는 항목 확인 → UAC 관리자 승인 → 백업·감사 기록 → 콘솔 자동 재시작. 설정 오류가 있으면 실행 시 자동으로 열립니다.
 - **음성(선택)**: 사내 Whisper 호환 엔드포인트(`/audio/transcriptions`)를 지정하면 🎤 버튼이 생깁니다.
   녹음을 시작하는 순간 에이전트가 화면을 미리 읽어 둡니다(warm-up).
 
@@ -155,7 +157,7 @@ Windows 단축키 허용목록·민감 앱 목록, `alt+left`/`f5` 화면 전환
 ```powershell
 cd open-skydive\windows
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
-# → windows\dist\SkydiveVCF-0.10.0-win-x64.zip (+ SHA256)
+# → windows\dist\SkydiveVCF-0.11.0-win-x64.zip (+ SHA256)
 ```
 
 - 테스트(코어 + C# 단위 + 실제 코어·mock LLM 통합)를 먼저 돌리고, 콘솔을 self-contained 단일 파일로 게시합니다.
@@ -183,16 +185,40 @@ zip과 SHA256 값을 반출·반입 절차에 따라 내부망으로 옮깁니�
 ## 설치 (내부망 PC, 관리자 PowerShell)
 
 ```powershell
-Expand-Archive SkydiveVCF-0.10.0-win-x64.zip C:\Temp\SkydiveVCF
+Expand-Archive SkydiveVCF-0.11.0-win-x64.zip C:\Temp\SkydiveVCF
 cd C:\Temp\SkydiveVCF
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
-notepad $env:ProgramData\SkydiveVCF\console.json      # llm.baseUrl, allowedHosts, endpoints 수정
-& "$env:ProgramFiles\SkydiveVCF\SkydiveVcf.exe" --check-config | Out-Host
 ```
 
 설치 위치: 프로그램 `%ProgramFiles%\SkydiveVCF`(사용자 읽기 전용), 관리 설정 `%ProgramData%\SkydiveVCF\console.json`
-(관리자만 수정), 감사 로그 `%ProgramData%\SkydiveVCF\audit`. 시작 메뉴 **Skydive VCF Console**로 실행한 뒤,
-⚙ 설정에서 LLM API 키를 등록합니다. 제거: `scripts\uninstall.ps1` (`-Purge`면 설정·감사 로그까지).
+(관리자만 수정), 감사 로그 `%ProgramData%\SkydiveVCF\audit`. 제거: `scripts\uninstall.ps1` (`-Purge`면 설정·감사 로그까지).
+
+### 설정 화면 (메모장 불필요)
+
+시작 메뉴 **Skydive VCF Console**로 실행합니다. 설정에 오류가 있으면(설치 직후의 예시 주소 포함) **설정 화면이 자동으로
+열립니다**. 이후에는 HUD의 ⚙ → **설정 열기**.
+
+| 탭 | 내용 |
+|---|---|
+| AI 모델 서버 | PAIS/vLLM 주소·API 형식·모델, **인증 없음 / API 키**, 사내 CA, 프록시·평문 HTTP, 단계·토큰 한도 |
+| 음성 입력 | Whisper 등 STT 주소·모델·언어 |
+| 콘솔 바로가기 | vCenter·NSX·Avi 주소 표 (추가·삭제·순서·접속 확인) |
+| 네트워크·프로그램 | 허용 호스트, 내부망 전용 규칙, 조작 허용·차단 프로그램, 실행기 |
+| 운영 규칙 | 승인 사유·계획 승인·2차 승인 단어·변경 허용 시간·변경요청 번호·한도 |
+| 기록·감사 | 감사 폴더·SIEM(syslog)·가림 패턴, 스크린샷 범위·품질 |
+| Claude Code 연동 / 화면 / 런북 / 전체 JSON | MCP 연동 권한, HUD·커서, 런북 편집, 파일 전체 직접 편집 |
+
+- **연결 테스트**: 저장 전 값으로 실제 요청을 보냅니다 — 내부망 주소 확인 → TLS → `/models`(인증 없음이면 헤더 없이) →
+  모델 이름 존재 → 짧은 응답 1회. 서버 모델 목록이 나오면 눌러서 고릅니다.
+- **사내 CA**: 인증서 오류가 나면 서버가 보낸 루트 인증서의 주체·만료·**SHA-256 지문**을 보여 주고, 확인 후 **CA로 신뢰**를
+  누르면 저장 시 `%ProgramData%\SkydiveVCF\ca\llm-ca.pem`에 보관하고 `llm.caFile`로 지정합니다 (PEM 붙여 넣기도 가능,
+  개인 키 블록은 버림).
+- **저장**: 바뀌는 항목 목록을 보여 준 뒤 저장합니다. 관리 설정은 관리자만 쓸 수 있으므로 **UAC 관리자 승인 창**이 뜨고,
+  승인된 관리자 실행(`SkydiveVcf.exe --apply-config`)이 화면에서 본 내용과 해시가 같은지 확인한 뒤에만 씁니다.
+  이전 파일은 `backup\`에 최근 20개 보관, 변경 항목은 감사 로그(`config_changed`)에 남고, 콘솔은 새 설정으로 다시 시작합니다.
+  작업·대기열·계획이 진행 중이면 저장하지 않습니다.
+- API 키는 설정 파일이 아니라 Windows 자격 증명 관리자에 저장됩니다. PAIS가 인증 없이 열려 있으면 **인증 없음**을 고르면
+  요청에 `Authorization` 헤더를 넣지 않습니다.
 
 ## 설정 (`console.json`)
 
@@ -274,7 +300,9 @@ Rust 코어 테스트 → mock LLM 기동 → C# 전체 빌드(경고=오류) �
 
 | 증상 | 확인 |
 |---|---|
-| HUD에 "설정 오류" | ⚙ 점검 목록, `SkydiveVcf.exe --check-config` |
+| HUD에 "설정 오류" | 배너의 **설정 열기** → 연결 테스트, 또는 `SkydiveVcf.exe --check-config` |
+| 연결 테스트 "TLS 인증서를 신뢰할 수 없습니다" | 지문 확인 후 **CA로 신뢰** → 저장 |
+| 저장 시 "관리자 승인(UAC)이 취소" | 관리자 계정으로 승인해야 관리 설정이 바뀝니다 |
 | "LLM 호스트가 외부 주소로 조회됩니다" | 사내 DNS, 또는 `network.llmHosts`에 게이트웨이 등록 |
 | 페이지 요소가 거의 없음 | 전용 브라우저(`VCF Browser`, `--force-renderer-accessibility`)로 열었는지 |
 | "Blocked page" | 주소가 `network.allowedHosts` 밖. 정상 콘솔이면 허용 목록에 추가 |

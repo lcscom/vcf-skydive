@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Skydive VCF Console — 설정</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/settings.css">
+</head>
+<body>
+<div class="shell">
+  <header class="head">
+    <div class="brand"><img src="/icon.svg" alt="" class="logo"><div><div class="title">설정</div><div class="sub" id="path">불러오는 중…</div></div></div>
+    <div class="head-right" id="head-status"></div>
+  </header>
+  <div class="body">
+    <nav class="nav" id="nav" aria-label="설정 영역"></nav>
+    <main class="main" id="main">
+      <div class="notice hidden" id="notice"></div>
+      <div id="sections"></div>
+    </main>
+  </div>
+  <footer class="bar">
+    <div class="bar-left" id="bar-msg">변경 없음</div>
+    <div class="bar-right">
+      <button class="btn" id="btn-revert" disabled>되돌리기</button>
+      <button class="btn" id="btn-check">검사</button>
+      <button class="btn primary" id="btn-save" disabled>저장</button>
+    </div>
+  </footer>
+</div>
+
+<div class="modal hidden" id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <div class="modal-card">
+    <h2 id="modal-title"></h2>
+    <div id="modal-body"></div>
+    <div class="modal-actions" id="modal-actions"></div>
+  </div>
+</div>
+<script src="/settings.js"></script>
+</body>
+</html>
